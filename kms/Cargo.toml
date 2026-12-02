@@ -45,8 +45,12 @@ dstack-types.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 serde-duration.workspace = true
+dcap-qvl.workspace = true
 dstack-verifier = { workspace = true, default-features = false }
 dstack-mr.workspace = true
 
 [features]
 default = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

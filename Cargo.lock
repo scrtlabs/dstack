@@ -2424,6 +2424,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "dcap-qvl",
  "dstack-guest-agent-rpc",
  "dstack-kms-rpc",
  "dstack-mr",

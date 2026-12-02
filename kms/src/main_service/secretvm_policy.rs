@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! SecretVM PoC policy engine support (Nebius PoC, plan task K1).
+//!
+//! The stock auth webhook receives `BootInfo`, which has no individual
+//! measurement registers and no platform data. The PoC policy engine needs
+//! them to check the image, the guest platform and the host platform, so the
+//! KMS extracts them from the verified quote and sends them as `tdx`.
+
+use anyhow::{bail, Context, Result};
+use dcap_qvl::quote::{Quote, Report, TDReport10};
+use ra_tls::attestation::VerifiedAttestation;
+use serde::{Deserialize, Serialize};
+use serde_human_bytes as hex_bytes;
+
+/// RTMR3 events written by the SecretVM initramfs (`dstack-util`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Rtmr3Events {
+    #[serde(with = "hex_bytes")]
+    pub app_id: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub compose_hash: Vec<u8>,
+    /// `os-image-hash` event payload: the rootfs hash measured by the guest.
+    /// Unlike `BootInfo.osImageHash`, this does not come from the host-supplied
+    /// `vm_config`.
+    #[serde(with = "hex_bytes")]
+    pub os_image_hash: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub instance_id: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub docker_files_hash: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub key_provider: Vec<u8>,
+    /// Names of all events in order, including ones the policy does not use.
+    pub names: Vec<String>,
+}
+
+/// The TCB level in the PCK certificate (Intel SGX extension).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PckTcb {
+    /// The 16 platform TCB component SVNs (CPUSVN).
+    pub components: Vec<u8>,
+    pub pcesvn: u16,
+}
+
+/// Every TDX field the PoC policy checks or logs (plan 2.2 step 5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TdxEvidence {
+    // TD report
+    #[serde(with = "hex_bytes")]
+    pub mr_td: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub rtmr0: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub rtmr1: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub rtmr2: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub rtmr3: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub td_attributes: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub xfam: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub mr_config_id: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub mr_owner: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub mr_owner_config: Vec<u8>,
+    // TDX module
+    #[serde(with = "hex_bytes")]
+    pub mr_seam: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub mr_signer_seam: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub seam_attributes: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub tee_tcb_svn: Vec<u8>,
+    /// Only in TD 1.5 reports; empty otherwise.
+    #[serde(with = "hex_bytes")]
+    pub tee_tcb_svn2: Vec<u8>,
+    // Quote header (QE and PCE, logged only)
+    pub qe_svn: u16,
+    pub pce_svn: u16,
+    // PCK certificate
+    #[serde(with = "hex_bytes")]
+    pub fmspc: Vec<u8>,
+    pub pck_tcb: PckTcb,
+    // Appraisal by dcap-qvl
+    pub tcb_status: String,
+    pub advisory_ids: Vec<String>,
+    pub platform_tcb_status: String,
+    pub qe_tcb_status: String,
+    /// sha256 of the PPID, same as `BootInfo.deviceId`.
+    #[serde(with = "hex_bytes")]
+    pub device_id: Vec<u8>,
+    pub rtmr3_events: Rtmr3Events,
+}
+
+fn status_str<T: Serialize + std::fmt::Debug>(status: &T) -> String {
+    match serde_json::to_value(status) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => format!("{status:?}"),
+    }
+}
+
+impl TdxEvidence {
+    /// Extract the evidence from an attestation that has already been verified
+    /// (DCAP signature chain, collateral, RTMR3 replay).
+    pub fn from_attestation(att: &VerifiedAttestation) -> Result<Self> {
+        let verified = att.report.tdx_report().context("not a TDX attestation")?;
+        let quote = att
+            .decode_tdx_quote()
+            .context("failed to decode TDX quote")?;
+        let mut evidence = Self::from_quote(&quote)?;
+        evidence.tcb_status = verified.status.clone();
+        evidence.advisory_ids = verified.advisory_ids.clone();
+        evidence.platform_tcb_status = status_str(&verified.platform_status.status);
+        evidence.qe_tcb_status = status_str(&verified.qe_status.status);
+        evidence.device_id = sha2_256(&verified.ppid);
+        evidence.rtmr3_events = Rtmr3Events::from_events(
+            att.runtime_events
+                .iter()
+                .map(|e| (e.event.as_str(), &e.payload[..])),
+        );
+        Ok(evidence)
+    }
+
+    /// Fields that come from the quote bytes alone. Appraisal results and
+    /// RTMR3 events are left empty.
+    pub fn from_quote(quote: &Quote) -> Result<Self> {
+        let (td, tee_tcb_svn2): (&TDReport10, Vec<u8>) = match &quote.report {
+            Report::TD10(r) => (r, Vec::new()),
+            Report::TD15(r) => (&r.base, r.tee_tcb_svn2.to_vec()),
+            Report::SgxEnclave(_) => bail!("SGX quote, expected TDX"),
+        };
+        let pem = quote
+            .raw_cert_chain()
+            .context("quote has no PCK certificate chain")?;
+        let pck = dcap_qvl::intel::parse_pck_extension_from_pem(pem)
+            .context("failed to parse the PCK certificate")?;
+        Ok(Self {
+            mr_td: td.mr_td.to_vec(),
+            rtmr0: td.rt_mr0.to_vec(),
+            rtmr1: td.rt_mr1.to_vec(),
+            rtmr2: td.rt_mr2.to_vec(),
+            rtmr3: td.rt_mr3.to_vec(),
+            td_attributes: td.td_attributes.to_vec(),
+            xfam: td.xfam.to_vec(),
+            mr_config_id: td.mr_config_id.to_vec(),
+            mr_owner: td.mr_owner.to_vec(),
+            mr_owner_config: td.mr_owner_config.to_vec(),
+            mr_seam: td.mr_seam.to_vec(),
+            mr_signer_seam: td.mr_signer_seam.to_vec(),
+            seam_attributes: td.seam_attributes.to_vec(),
+            tee_tcb_svn: td.tee_tcb_svn.to_vec(),
+            tee_tcb_svn2,
+            qe_svn: quote.header.qe_svn,
+            pce_svn: quote.header.pce_svn,
+            fmspc: pck.fmspc.to_vec(),
+            pck_tcb: PckTcb {
+                components: pck.cpu_svn.to_vec(),
+                pcesvn: pck.pce_svn,
+            },
+            tcb_status: String::new(),
+            advisory_ids: Vec::new(),
+            platform_tcb_status: String::new(),
+            qe_tcb_status: String::new(),
+            device_id: sha2_256(&pck.ppid),
+            rtmr3_events: Rtmr3Events::default(),
+        })
+    }
+}
+
+impl Rtmr3Events {
+    /// Same lookup rule as `Attestation::find_event`: the first event with the
+    /// name, ignoring everything after `system-ready`.
+    pub fn from_events<'a>(events: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Self {
+        let mut out = Self::default();
+        let mut sealed = false;
+        for (name, payload) in events {
+            out.names.push(name.to_string());
+            if sealed {
+                continue;
+            }
+            let slot = match name {
+                "system-ready" => {
+                    sealed = true;
+                    continue;
+                }
+                "app-id" => &mut out.app_id,
+                "compose-hash" => &mut out.compose_hash,
+                "os-image-hash" => &mut out.os_image_hash,
+                "instance-id" => &mut out.instance_id,
+                "docker-files-hash" => &mut out.docker_files_hash,
+                "key-provider" => &mut out.key_provider,
+                _ => continue,
+            };
+            if slot.is_empty() {
+                *slot = payload.to_vec();
+            }
+        }
+        out
+    }
+}
+
+fn sha2_256(data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).to_vec()
+}
+
+/// Extended response of the PoC policy engine (plan task A4). Every field the
+/// decision log needs is required: a response without them is a deny.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PolicyDecision {
+    pub policy_contract: String,
+    pub policy_version: u64,
+    pub policy_block: u64,
+    pub policy_hash: String,
+    /// check name -> "pass" | "fail" | "skip"
+    pub checks: std::collections::BTreeMap<String, String>,
+    pub reasons: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QUOTE: &[u8] = include_bytes!("../../../ra-tls/assets/tdx_quote");
+
+    /// Raw offsets in a TDX v4 quote: 48-byte header, then the TD report.
+    fn raw(off: usize, len: usize) -> Vec<u8> {
+        QUOTE[48 + off..48 + off + len].to_vec()
+    }
+
+    #[test]
+    fn evidence_fields_come_from_the_right_offsets() {
+        let quote = Quote::parse(QUOTE).unwrap();
+        let ev = TdxEvidence::from_quote(&quote).unwrap();
+        // TD report layout (Intel TDX DCAP Quote Generation Library, A.3.2)
+        assert_eq!(ev.tee_tcb_svn, raw(0, 16));
+        assert_eq!(ev.mr_seam, raw(16, 48));
+        assert_eq!(ev.mr_signer_seam, raw(64, 48));
+        assert_eq!(ev.seam_attributes, raw(112, 8));
+        assert_eq!(ev.td_attributes, raw(120, 8));
+        assert_eq!(ev.xfam, raw(128, 8));
+        assert_eq!(ev.mr_td, raw(136, 48));
+        assert_eq!(ev.mr_config_id, raw(184, 48));
+        assert_eq!(ev.mr_owner, raw(232, 48));
+        assert_eq!(ev.mr_owner_config, raw(280, 48));
+        assert_eq!(ev.rtmr0, raw(328, 48));
+        assert_eq!(ev.rtmr1, raw(376, 48));
+        assert_eq!(ev.rtmr2, raw(424, 48));
+        assert_eq!(ev.rtmr3, raw(472, 48));
+        // header: qe_svn at 8, pce_svn at 10
+        assert_eq!(ev.qe_svn, u16::from_le_bytes([QUOTE[8], QUOTE[9]]));
+        assert_eq!(ev.pce_svn, u16::from_le_bytes([QUOTE[10], QUOTE[11]]));
+        // PCK certificate
+        assert_eq!(ev.fmspc, quote.fmspc().unwrap().to_vec());
+        assert_eq!(ev.pck_tcb.components.len(), 16);
+        assert_eq!(ev.device_id.len(), 32);
+        assert!(ev.tee_tcb_svn2.is_empty() || ev.tee_tcb_svn2.len() == 16);
+    }
+
+    #[test]
+    fn evidence_serializes_as_camel_case_hex() {
+        let quote = Quote::parse(QUOTE).unwrap();
+        let ev = TdxEvidence::from_quote(&quote).unwrap();
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["mrTd"].as_str().unwrap(), hex::encode(&ev.mr_td));
+        assert_eq!(v["pckTcb"]["components"].as_array().unwrap().len(), 16);
+        assert!(v["rtmr3Events"]["osImageHash"].is_string());
+        let back: TdxEvidence = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn events_take_first_and_stop_at_system_ready() {
+        let ev = Rtmr3Events::from_events([
+            ("app-id", &[1u8, 2][..]),
+            ("compose-hash", &[3u8][..]),
+            ("os-image-hash", &[4u8][..]),
+            ("compose-hash", &[9u8][..]),
+            ("system-ready", &[][..]),
+            ("docker-files-hash", &[5u8][..]),
+        ]);
+        assert_eq!(ev.app_id, vec![1, 2]);
+        assert_eq!(ev.compose_hash, vec![3]);
+        assert_eq!(ev.os_image_hash, vec![4]);
+        assert!(ev.docker_files_hash.is_empty());
+        assert_eq!(ev.names.len(), 6);
+    }
+}

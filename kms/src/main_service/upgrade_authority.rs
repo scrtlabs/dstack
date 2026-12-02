@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::config::{AuthApi, KmsConfig};
+use super::secretvm_policy::{PolicyDecision, TdxEvidence};
+use crate::config::{AuthApi, KmsConfig, SecretvmPolicy, Webhook};
 use anyhow::{bail, Context, Result};
 use dstack_guest_agent_rpc::{
     dstack_guest_client::DstackGuestClient, AttestResponse, RawQuoteArgs,
@@ -37,6 +38,13 @@ pub(crate) struct BootInfo {
     pub key_provider_info: Vec<u8>,
     pub tcb_status: String,
     pub advisory_ids: Vec<String>,
+    /// Extended TDX evidence for the SecretVM policy engine. Stock webhooks
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdx: Option<TdxEvidence>,
+    /// Why `tdx` could not be extracted, if it could not.
+    #[serde(skip)]
+    pub tdx_error: Option<String>,
 }
 
 pub(crate) fn build_boot_info(
@@ -57,6 +65,14 @@ pub(crate) fn build_boot_info(
         }
     };
     let app_info = att.decode_app_info_ex(use_boottime_mr, vm_config_str)?;
+    let (tdx, tdx_error) = if att.report.tdx_report().is_some() {
+        match TdxEvidence::from_attestation(att) {
+            Ok(evidence) => (Some(evidence), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        }
+    } else {
+        (None, Some("not a TDX attestation".to_string()))
+    };
     Ok(BootInfo {
         attestation_mode: att.quote.mode(),
         mr_aggregated: app_info.mr_aggregated.to_vec(),
@@ -69,6 +85,8 @@ pub(crate) fn build_boot_info(
         key_provider_info: app_info.key_provider_info,
         tcb_status,
         advisory_ids,
+        tdx,
+        tdx_error,
     })
 }
 
@@ -92,6 +110,9 @@ pub(crate) struct BootResponse {
     pub is_allowed: bool,
     pub gateway_app_id: String,
     pub reason: String,
+    /// Present only in SecretVM policy engine responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyDecision>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,6 +143,24 @@ async fn http_post<R: DeserializeOwned>(url: &str, body: &impl Serialize) -> Res
     send_request(reqwest::Client::new().post(url).json(body), url).await
 }
 
+async fn http_post_with_timeout<R: DeserializeOwned>(
+    url: &str,
+    body: &impl Serialize,
+    timeout: std::time::Duration,
+) -> Result<R> {
+    let req = reqwest::Client::new().post(url).timeout(timeout).json(body);
+    send_request(req, url).await
+}
+
+fn deny(reason: String) -> BootResponse {
+    BootResponse {
+        is_allowed: false,
+        gateway_app_id: String::new(),
+        reason,
+        policy: None,
+    }
+}
+
 async fn send_request<R: DeserializeOwned>(req: reqwest::RequestBuilder, url: &str) -> Result<R> {
     static USER_AGENT: &str = concat!("dstack-kms/", env!("CARGO_PKG_VERSION"));
     let response = req.header("User-Agent", USER_AGENT).send().await?;
@@ -143,6 +182,7 @@ impl AuthApi {
                 is_allowed: true,
                 reason: "".to_string(),
                 gateway_app_id: dev.gateway_app_id.clone(),
+                policy: None,
             }),
             AuthApi::Webhook { webhook } => {
                 let path = if is_kms {
@@ -152,6 +192,24 @@ impl AuthApi {
                 };
                 let url = url_join(&webhook.url, path);
                 http_post(&url, &boot_info).await
+            }
+            AuthApi::SecretvmPolicy { secretvm_policy } => {
+                let cfg = secretvm_policy;
+                if is_kms {
+                    // KMS replication and self checks stay on DstackKms.
+                    let url = url_join(&cfg.url, "bootAuth/kms");
+                    return http_post_with_timeout(&url, &boot_info, cfg.timeout).await;
+                }
+                if boot_info.tdx.is_none() {
+                    let why = boot_info.tdx_error.as_deref().unwrap_or("missing");
+                    return Ok(deny(format!(
+                        "cpu.evidence: TDX evidence unavailable: {why}"
+                    )));
+                }
+                let url = url_join(&cfg.url, "secretvm/bootAuth/app");
+                let response: BootResponse =
+                    http_post_with_timeout(&url, &boot_info, cfg.timeout).await?;
+                check_policy_response(response)
             }
         }
     }
@@ -165,8 +223,13 @@ impl AuthApi {
                 chain_id: None,
                 app_implementation: None,
             }),
-            AuthApi::Webhook { webhook } => {
-                let info: AuthApiInfoResponse = http_get(&webhook.url).await?;
+            AuthApi::Webhook {
+                webhook: Webhook { url },
+            }
+            | AuthApi::SecretvmPolicy {
+                secretvm_policy: SecretvmPolicy { url, .. },
+            } => {
+                let info: AuthApiInfoResponse = http_get(url).await?;
                 Ok(GetInfoResponse {
                     is_dev: false,
                     kms_contract_address: Some(info.kms_contract_addr.clone()),
@@ -176,6 +239,23 @@ impl AuthApi {
                 })
             }
         }
+    }
+}
+
+/// Fail closed: an allow must carry the full decision record, otherwise the
+/// decision cannot be logged and is turned into a deny.
+fn check_policy_response(response: BootResponse) -> Result<BootResponse> {
+    if !response.is_allowed {
+        return Ok(response);
+    }
+    match &response.policy {
+        Some(p) if !p.checks.is_empty() && p.checks.values().all(|r| r != "fail") => Ok(response),
+        Some(_) => Ok(deny(
+            "policy engine allowed with no checks or with failed checks".to_string(),
+        )),
+        None => Ok(deny(
+            "policy engine response has no decision record".to_string(),
+        )),
     }
 }
 
@@ -246,4 +326,163 @@ pub(crate) async fn ensure_kms_allowed(
         bail!("boot denied: {}", response.reason);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod secretvm_policy_tests {
+    //! K4: the SecretVM policy path fails closed.
+    use super::*;
+    use crate::config::SecretvmPolicy;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn boot_info(with_tdx: bool) -> BootInfo {
+        let quote =
+            dcap_qvl::quote::Quote::parse(include_bytes!("../../../ra-tls/assets/tdx_quote"))
+                .unwrap();
+        BootInfo {
+            attestation_mode: AttestationMode::DstackTdx,
+            mr_aggregated: vec![0; 32],
+            os_image_hash: vec![0; 32],
+            mr_system: vec![0; 32],
+            app_id: vec![0; 20],
+            compose_hash: vec![0; 32],
+            instance_id: vec![0; 20],
+            device_id: vec![0; 32],
+            key_provider_info: vec![],
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            tdx: with_tdx.then(|| TdxEvidence::from_quote(&quote).unwrap()),
+            tdx_error: (!with_tdx).then(|| "no PCK certificate".to_string()),
+        }
+    }
+
+    /// One-shot HTTP server answering every request with `status` and `body`,
+    /// optionally after `delay`. Returns the base URL and the paths it saw.
+    async fn serve(
+        status: u16,
+        body: &'static str,
+        delay: Duration,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 1 << 20];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let _ = tx.send(path);
+                tokio::time::sleep(delay).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, rx)
+    }
+
+    fn api(url: String, timeout: Duration) -> AuthApi {
+        AuthApi::SecretvmPolicy {
+            secretvm_policy: SecretvmPolicy { url, timeout },
+        }
+    }
+
+    const FULL_ALLOW: &str = r#"{"isAllowed":true,"gatewayAppId":"","reason":"",
+        "policy":{"policyContract":"0x1","policyVersion":3,"policyBlock":10,"policyHash":"0xab",
+        "checks":{"cpu.image":"pass","app.compose":"pass"},"reasons":[]}}"#;
+
+    #[tokio::test]
+    async fn allow_with_full_record_is_allowed_and_uses_the_secretvm_path() {
+        let (url, mut seen) = serve(200, FULL_ALLOW, Duration::ZERO).await;
+        let r = api(url, Duration::from_secs(5))
+            .is_app_allowed(&boot_info(true), false)
+            .await
+            .unwrap();
+        assert!(r.is_allowed);
+        assert_eq!(r.policy.unwrap().policy_version, 3);
+        assert_eq!(seen.recv().await.unwrap(), "/secretvm/bootAuth/app");
+    }
+
+    #[tokio::test]
+    async fn missing_tdx_evidence_is_denied_without_calling_the_engine() {
+        let (url, mut seen) = serve(200, FULL_ALLOW, Duration::ZERO).await;
+        let r = api(url, Duration::from_secs(5))
+            .is_app_allowed(&boot_info(false), false)
+            .await
+            .unwrap();
+        assert!(!r.is_allowed);
+        assert!(r.reason.contains("no PCK certificate"), "{}", r.reason);
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn allow_without_decision_record_is_denied() {
+        let (url, _) = serve(
+            200,
+            r#"{"isAllowed":true,"gatewayAppId":"","reason":""}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let r = api(url, Duration::from_secs(5))
+            .is_app_allowed(&boot_info(true), false)
+            .await
+            .unwrap();
+        assert!(!r.is_allowed);
+    }
+
+    #[tokio::test]
+    async fn allow_with_a_failed_check_is_denied() {
+        let body = r#"{"isAllowed":true,"gatewayAppId":"","reason":"","policy":{"policyContract":"0x1",
+            "policyVersion":1,"policyBlock":1,"policyHash":"0x","checks":{"cpu.image":"fail"},"reasons":[]}}"#;
+        let (url, _) = serve(200, body, Duration::ZERO).await;
+        let r = api(url, Duration::from_secs(5))
+            .is_app_allowed(&boot_info(true), false)
+            .await
+            .unwrap();
+        assert!(!r.is_allowed);
+    }
+
+    #[tokio::test]
+    async fn engine_errors_are_errors() {
+        // Each of these must not produce an allow. `is_app_allowed` returns
+        // Err, which `get_app_key` turns into a refusal.
+        let cases: [(u16, &'static str, Duration); 3] = [
+            (500, r#"{"error":"boom"}"#, Duration::ZERO),
+            (200, "not json", Duration::ZERO),
+            (200, FULL_ALLOW, Duration::from_secs(3)),
+        ];
+        for (status, body, delay) in cases {
+            let (url, _) = serve(status, body, delay).await;
+            let r = api(url, Duration::from_secs(1))
+                .is_app_allowed(&boot_info(true), false)
+                .await;
+            assert!(r.is_err(), "status={status} body={body} delay={delay:?}");
+        }
+        // Nothing listening.
+        let r = api("http://127.0.0.1:1".into(), Duration::from_secs(1))
+            .is_app_allowed(&boot_info(true), false)
+            .await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn kms_self_check_goes_to_the_stock_path() {
+        let (url, mut seen) = serve(
+            200,
+            r#"{"isAllowed":true,"gatewayAppId":"","reason":""}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let r = api(url, Duration::from_secs(5))
+            .is_app_allowed(&boot_info(true), true)
+            .await
+            .unwrap();
+        assert!(r.is_allowed);
+        assert_eq!(seen.recv().await.unwrap(), "/bootAuth/kms");
+    }
 }

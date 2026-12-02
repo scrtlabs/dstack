@@ -97,6 +97,10 @@ pub(crate) enum AuthApi {
     Dev { dev: Dev },
     #[serde(rename = "webhook")]
     Webhook { webhook: Webhook },
+    /// SecretVM PoC policy engine: receives the extended TDX evidence and
+    /// returns per-check results. Any failure to get a complete answer is a deny.
+    #[serde(rename = "secretvm-policy")]
+    SecretvmPolicy { secretvm_policy: SecretvmPolicy },
 }
 
 impl AuthApi {
@@ -111,6 +115,17 @@ pub(crate) struct Webhook {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub(crate) struct SecretvmPolicy {
+    pub url: String,
+    #[serde(with = "serde_duration", default = "default_policy_timeout")]
+    pub timeout: Duration,
+}
+
+fn default_policy_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Dev {
     pub gateway_app_id: String,
 }
@@ -119,4 +134,22 @@ pub(crate) struct Dev {
 pub(crate) struct OnboardConfig {
     pub enabled: bool,
     pub auto_bootstrap_domain: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_selects_secretvm_policy() {
+        let cfg: KmsConfig = load_config_figment(None)
+            .merge(("core.auth_api.type", "secretvm-policy"))
+            .extract_inner("core")
+            .unwrap();
+        let AuthApi::SecretvmPolicy { secretvm_policy } = cfg.auth_api else {
+            panic!("expected secretvm-policy");
+        };
+        assert_eq!(secretvm_policy.url, "http://auth-api:8000");
+        assert_eq!(secretvm_policy.timeout, Duration::from_secs(30));
+    }
 }
