@@ -6,10 +6,14 @@ import fastify, { FastifyInstance } from 'fastify';
 import { EthereumBackend } from './ethereum';
 import { BootInfo, BootResponse } from './types';
 import { ethers } from 'ethers';
+import { PolicyReader } from './secretvm/policy';
+import { SecretVmPolicyEngine } from './secretvm/engine';
+import { SecretVmBootInfo, SecretVmBootResponse } from './secretvm/types';
 
 declare module 'fastify' {
   interface FastifyInstance {
     ethereum: EthereumBackend;
+    secretvm: SecretVmPolicyEngine;
   }
 }
 
@@ -49,6 +53,17 @@ export async function build(): Promise<FastifyInstance> {
   const kmsContractAddr = process.env.KMS_CONTRACT_ADDR || '0x0000000000000000000000000000000000000000';
   const provider = new ethers.JsonRpcProvider(rpcUrl);
   server.decorate('ethereum', new EthereumBackend(provider, kmsContractAddr));
+
+  // SecretVM PoC policy engine (Nebius PoC). Reads the app's SecretVmAppPolicy.
+  const env = (name: string) => (process.env[name] ? Number(process.env[name]) : undefined);
+  const reader = new PolicyReader(provider, {
+    kmsContract: kmsContractAddr === ethers.ZeroAddress ? undefined : kmsContractAddr,
+    confirmations: env('SECRETVM_POLICY_CONFIRMATIONS'),
+    cacheMs: env('SECRETVM_POLICY_CACHE_MS') ?? 2000,
+    logsFromBlock: env('SECRETVM_POLICY_LOGS_FROM_BLOCK'),
+    logsChunk: env('SECRETVM_POLICY_LOGS_CHUNK'),
+  });
+  server.decorate('secretvm', new SecretVmPolicyEngine(reader, () => server.ethereum.getGatewayAppId()));
 
   server.get('/', async (request, reply) => {
     const batch = await Promise.all([
@@ -111,6 +126,31 @@ export async function build(): Promise<FastifyInstance> {
         isAllowed: false,
         gatewayAppId: '',
         reason: `${error instanceof Error ? error.message : String(error)}`
+      });
+    }
+  });
+
+  server.post<{
+    Body: SecretVmBootInfo;
+    Reply: SecretVmBootResponse;
+  }>('/secretvm/bootAuth/app', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['appId', 'composeHash', 'osImageHash', 'tdx'],
+        properties: { tdx: { type: 'object' } },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      return await server.secretvm.decide(request.body);
+    } catch (error) {
+      // No decision record: the KMS treats this as a deny.
+      request.log.error(error);
+      reply.code(200).send({
+        isAllowed: false,
+        gatewayAppId: '',
+        reason: `policy engine error: ${error instanceof Error ? error.message : String(error)}`,
       });
     }
   });
