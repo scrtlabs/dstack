@@ -197,6 +197,18 @@ describe('SecretVM policy engine on anvil', () => {
     expect(r.reason).toContain(check);
   });
 
+  test('the stock DstackKms boot check never allows a SecretVmAppPolicy app', async () => {
+    const rootfs = '0x' + base.osImageHash;
+    await (await kms.addOsImageHash(rootfs)).wait();
+    const [ok, reason] = await kms.isAppAllowed({
+      appId, composeHash: '0x' + base.composeHash, instanceId: ethers.ZeroAddress,
+      deviceId: ethers.ZeroHash, mrAggregated: ethers.ZeroHash, mrSystem: ethers.ZeroHash,
+      osImageHash: rootfs, tcbStatus: 'UpToDate', advisoryIds: [],
+    });
+    expect(ok).toBe(false);
+    expect(reason).toMatch(/policy engine/);
+  });
+
   test('unregistered app: deny on app.registered', async () => {
     const other = await new SecretVmAppPolicy__factory(anvil.wallet).deploy(await anvil.wallet.getAddress(), flags());
     const b = bootInfo(await other.getAddress());

@@ -102,20 +102,18 @@ contract SecretVmAppPolicy is Ownable2Step, ERC165, IAppAuth {
         return keccak256(preimage);
     }
 
-    /// @notice `DstackKms` compatibility: checks the compose hash of an app
-    ///         without docker-files. The PoC policy engine never relies on
-    ///         this alone.
-    function isAppAllowed(AppBootInfo calldata bootInfo)
+    /// @notice `IAppAuth` is implemented so the contract can be registered in
+    ///         `DstackKms`, but it always denies. The stock boot check sees
+    ///         only the compose and OS image hashes; keys for this app are
+    ///         released only through the SecretVM policy engine, which checks
+    ///         the image, platforms and docker-files as well.
+    function isAppAllowed(AppBootInfo calldata)
         external
-        view
+        pure
         override
         returns (bool isAllowed_, string memory reason)
     {
-        bytes32 h = keccak256(abi.encode(bootInfo.composeHash, bytes32(0)));
-        if (!allowed[Kind.COMPOSE][h]) {
-            return (false, "Compose hash not allowed");
-        }
-        return (true, "");
+        return (false, "SecretVmAppPolicy: use the SecretVM policy engine");
     }
 
     function supportsInterface(bytes4 interfaceId) public view virtual override(ERC165, IERC165) returns (bool) {

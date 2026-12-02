@@ -392,7 +392,7 @@ export interface SecretVmAppPolicy extends BaseContract {
   >;
 
   isAppAllowed: TypedContractMethod<
-    [bootInfo: IAppAuth.AppBootInfoStruct],
+    [arg0: IAppAuth.AppBootInfoStruct],
     [[boolean, string] & { isAllowed_: boolean; reason: string }],
     "view"
   >;
@@ -484,7 +484,7 @@ export interface SecretVmAppPolicy extends BaseContract {
   getFunction(
     nameOrSignature: "isAppAllowed"
   ): TypedContractMethod<
-    [bootInfo: IAppAuth.AppBootInfoStruct],
+    [arg0: IAppAuth.AppBootInfoStruct],
     [[boolean, string] & { isAllowed_: boolean; reason: string }],
     "view"
   >;

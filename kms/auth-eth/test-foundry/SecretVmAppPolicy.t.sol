@@ -222,22 +222,14 @@ contract SecretVmAppPolicyTest is Test {
 
     // ---------------- DstackKms compatibility ----------------
 
-    function test_isAppAllowedChecksComposeOnly() public {
+    function test_isAppAllowedAlwaysDenies() public {
         bytes32 compose = keccak256("compose");
         IAppAuth.AppBootInfo memory info;
         info.composeHash = compose;
+        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose, bytes32(0)));
         (bool ok, string memory reason) = policy.isAppAllowed(info);
         assertFalse(ok);
-        assertEq(reason, "Compose hash not allowed");
-
-        // An entry with docker-files does not satisfy the compose-only check.
-        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose, keccak256("files")));
-        (ok, ) = policy.isAppAllowed(info);
-        assertFalse(ok);
-
-        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose, bytes32(0)));
-        (ok, ) = policy.isAppAllowed(info);
-        assertTrue(ok);
+        assertEq(reason, "SecretVmAppPolicy: use the SecretVM policy engine");
     }
 
     function test_composeAndDockerFilesAreOneEntry() public {
