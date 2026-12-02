@@ -363,3 +363,52 @@ mod tests {
         d
     }
 }
+
+#[cfg(test)]
+mod fixture {
+    //! Writes a real log for the TypeScript verifier tests:
+    //! `KMS_LOG_FIXTURE=<dir> cargo test -p dstack-kms write_log_fixture`.
+    use super::*;
+
+    #[test]
+    fn write_log_fixture() {
+        let Ok(dir) = std::env::var("KMS_LOG_FIXTURE") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::remove_file(dir.join(LOG_FILE));
+        let root = SigningKey::from_slice(&[0x42u8; 32]).unwrap();
+        let log = DecisionLog::open(&dir, &root, json!({"version": "fixture"})).unwrap();
+        for (i, decision) in ["allow", "deny", "allow", "deny"].iter().enumerate() {
+            let mut f = Map::new();
+            f.insert("operation".into(), json!("GetAppKey"));
+            f.insert("decision".into(), json!(decision));
+            f.insert(
+                "reason".into(),
+                json!(if *decision == "deny" {
+                    "cpu.image: no approved entry"
+                } else {
+                    ""
+                }),
+            );
+            f.insert("boot".into(), json!({"appId": format!("{:040x}", i)}));
+            log.append("decision", f).unwrap();
+        }
+        log.heartbeat().unwrap();
+        let pubkey = log.public_key();
+        let sig = crate::crypto::sign_message(&root, b"dstack-kms-decision-log-key", b"", &pubkey)
+            .unwrap();
+        let key = json!({
+            "address": log.address(),
+            "publicKey": hex::encode(&pubkey),
+            "rootK256PublicKey": hex::encode(root.verifying_key().to_sec1_bytes()),
+            "rootSignature": hex::encode(sig),
+            "epoch": log.epoch(),
+        });
+        std::fs::write(
+            dir.join("log-key.json"),
+            serde_json::to_string_pretty(&key).unwrap(),
+        )
+        .unwrap();
+    }
+}

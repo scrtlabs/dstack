@@ -11,7 +11,8 @@
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
     "test:integration": "jest -c jest.integration.config.js",
-    "test:secretvm": "jest -c jest.secretvm.config.js"
+    "test:secretvm": "jest -c jest.secretvm.config.js",
+    "secretvm:log-sync": "ts-node scripts/secretvm-log-sync.ts"
   },
   "dependencies": {
     "@fastify/swagger": "^8.12.0",
