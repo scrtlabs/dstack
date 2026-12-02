@@ -266,6 +266,44 @@ mod tests {
         assert!(ev.tee_tcb_svn2.is_empty() || ev.tee_tcb_svn2.len() == 16);
     }
 
+    /// A quote from a running SecretVM (green-silkworm on ovh2, v0.0.35 small
+    /// prod, KMS=dstack), fetched from its public /cpu endpoint on 2026-12-02.
+    /// Expected values are from `secretvm-verify --raw`, an independent parser.
+    const SILKWORM_HEX: &str = include_str!("fixtures/green-silkworm-tdx-quote.hex");
+
+    #[test]
+    fn real_secretvm_quote_matches_secretvm_verify() {
+        let bytes = hex::decode(SILKWORM_HEX.trim()).unwrap();
+        let quote = Quote::parse(&bytes).unwrap();
+        let ev = TdxEvidence::from_quote(&quote).unwrap();
+        let h = |v: &[u8]| hex::encode(v);
+        assert_eq!(h(&ev.mr_td), "ba87a347454466680bfd267446df89d8117c04ea9f28234dd3d84e1a8a957d5adaf02d4aa88433b559fb13bd40f0109e");
+        assert_eq!(h(&ev.rtmr0), "671800f0b5fefa5ca79b63bde0ee0e55f38944cedfa69282ac014a9fc5f6a4a19b0cdfe33661012b3390d2aecb8e486a");
+        assert_eq!(h(&ev.rtmr1), "f019bdd985d30a1f3059912583f8fd82af19c6e3d6b4fffb676b6d8e8fab27e03c1107adc3308b43ce069b58cd8ab536");
+        assert_eq!(h(&ev.rtmr2), "adcefa80dcb1298728dc2e8e3dc8513f28b42744736f1575de22ffc6bdd6ebc92db2e95b4555630756dd9889eb89c321");
+        assert_eq!(h(&ev.rtmr3), "83a27123112db62287d5048df0f47ba80d84599b4221917a7c7fce93b8dd38a2aa9c3b7c3a88d958724fc6cc16e98404");
+        assert_eq!(h(&ev.mr_seam), "346bc77a1846cac214dd2e8edeb9ee4349449d6c3f9ff2c52149a634c27b7fd1bd314c2ef6b973eeebd55742952531a1");
+        assert_eq!(h(&ev.tee_tcb_svn), "0e010400000000000000000000000000");
+        assert_eq!(h(&ev.td_attributes), "0000001000000000");
+        assert_eq!(h(&ev.xfam), "e702060000000000");
+        assert_eq!(h(&ev.fmspc), "b0c06f000000");
+        assert_eq!(ev.mr_config_id, vec![0; 48]);
+        assert_eq!(ev.mr_owner, vec![0; 48]);
+        assert_eq!(ev.mr_owner_config, vec![0; 48]);
+        // Intel-signed production TDX module.
+        assert_eq!(ev.mr_signer_seam, vec![0; 48]);
+        assert_eq!(ev.seam_attributes, vec![0; 8]);
+        assert_eq!((ev.qe_svn, ev.pce_svn), (0, 0));
+        // PCK TCB level, cross-checked with `openssl asn1parse` of the PCK
+        // certificate (SGX extension 1.2.840.113741.1.13.1.2.{1..16,17}).
+        assert_eq!(
+            ev.pck_tcb.components,
+            [4, 4, 2, 2, 4, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(ev.pck_tcb.pcesvn, 11);
+        assert_eq!(ev.device_id.len(), 32);
+    }
+
     #[test]
     fn evidence_serializes_as_camel_case_hex() {
         let quote = Quote::parse(QUOTE).unwrap();
