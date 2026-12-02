@@ -1,0 +1,192 @@
+# PoC KMS for the Nebius SecretVM policy (plan 2.2-2.5), deployed as a SecretVM
+# workload (TDX). Three containers:
+#
+#   kms          dstack KMS with auth_api type "secretvm-policy" and the signed
+#                decision log. Port 8000 is the only public port.
+#   auth-api     the policy engine (kms/auth-eth). Reads DstackKms and
+#                SecretVmAppPolicy on Base Sepolia. Internal only.
+#   guest-agent  gives the KMS its own TDX quote and vm_config (attest, info).
+#                Internal only.
+#
+# Fill in before deploying:
+#   KMS_CONTRACT_ADDR   DstackKms proxy on Base Sepolia (deploy first, see
+#                       kms/auth-eth/README and the PoC runbook).
+#
+# Nothing secret lives in this file. The KMS root keys are generated at
+# bootstrap and stay on the encrypted VM disk (volume kms-certs). The guest
+# agent's own app keys are a throwaway CA generated at container start: the
+# KMS never uses them, but the guest agent refuses to start without them.
+
+x-build: &build
+  # The same inline Dockerfile for kms and guest-agent, so the second build is
+  # a cache hit and the Rust workspace is compiled once.
+  context: .
+  args:
+    DSTACK_COMMIT: 36708e909ee0643e3d56de79588c48467388833d
+  dockerfile_inline: |
+    FROM rust:1.92-slim-bookworm
+    ARG DSTACK_COMMIT
+    RUN apt-get update && apt-get install -y --no-install-recommends \
+          git ca-certificates pkg-config libssl-dev protobuf-compiler clang libclang-dev g++ openssl jq \
+        && rm -rf /var/lib/apt/lists/*
+    WORKDIR /src
+    RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$DSTACK_COMMIT"
+    # The repo toolchain file asks for extra targets (wasm, musl); the image
+    # toolchain is the same version, so use it as is.
+    RUN rm -f rust-toolchain.toml
+    RUN cargo build --release -p dstack-kms -p dstack-guest-agent \
+        && cp target/release/dstack-kms target/release/dstack-guest-agent /usr/local/bin/ \
+        && rm -rf target
+
+services:
+  kms:
+    build: *build
+    environment:
+      - DSTACK_AGENT_ADDRESS=http://guest-agent:8070
+    entrypoint: ["sh", "-c", "mkdir -p /kms/certs /kms/images /kms/decision-log && exec dstack-kms -c /kms/kms.toml"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - kms-certs:/kms/certs
+      - kms-decision-log:/kms/decision-log
+    configs:
+      - source: kms_toml
+        target: /kms/kms.toml
+    depends_on:
+      - auth-api
+      - guest-agent
+    restart: unless-stopped
+
+  auth-api:
+    build:
+      context: .
+      args:
+        DSTACK_COMMIT: 36708e909ee0643e3d56de79588c48467388833d
+      dockerfile_inline: |
+        FROM node:20-alpine
+        ARG DSTACK_COMMIT
+        RUN apk add --no-cache git
+        WORKDIR /src
+        RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$DSTACK_COMMIT"
+        WORKDIR /src/kms/auth-eth
+        RUN npm ci && npx tsc --project tsconfig.json
+        CMD ["node", "dist/src/main.js"]
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - ETH_RPC_URL=https://sepolia.base.org
+      - KMS_CONTRACT_ADDR=0x0000000000000000000000000000000000000000 # TODO: DstackKms proxy
+      # Read the policy 2 blocks behind head, so a reorg cannot flip a decision.
+      - SECRETVM_POLICY_CONFIRMATIONS=2
+    restart: unless-stopped
+
+  guest-agent:
+    build: *build
+    privileged: true
+    devices:
+      - /dev/tdx_guest:/dev/tdx_guest
+      - /dev/vsock:/dev/vsock
+      - /dev/sr0:/dev/sr0
+    volumes:
+      - /etc/tdx-attest.conf:/etc/tdx-attest.conf:ro
+      - /sys:/sys
+      - /run/log/dstack:/run/log/dstack
+    configs:
+      - source: agent_toml
+        target: /etc/dstack/dstack.toml
+      - source: agent_start
+        target: /usr/local/bin/agent-start.sh
+        mode: 0555
+    entrypoint: ["/usr/local/bin/agent-start.sh"]
+    restart: unless-stopped
+
+volumes:
+  kms-certs:
+  kms-decision-log:
+
+configs:
+  kms_toml:
+    # Only what differs from the defaults built into dstack-kms (kms/kms.toml).
+    content: |
+      [rpc.tls]
+      key = "/kms/certs/rpc.key"
+      certs = "/kms/certs/rpc.crt"
+      [rpc.tls.mutual]
+      ca_certs = "/kms/certs/tmp-ca.crt"
+      mandatory = false
+      [core]
+      cert_dir = "/kms/certs"
+      [core.decision_log]
+      enabled = true
+      dir = "/kms/decision-log"
+      heartbeat = "5m"
+      [core.image]
+      # SecretVM images are not on download.dstack.org; the policy engine
+      # checks the image (cpu.image, cpu.guest_platform, cpu.os_image) instead.
+      verify = false
+      cache_dir = "/kms/images"
+      [core.auth_api]
+      type = "secretvm-policy"
+      [core.auth_api.secretvm_policy]
+      url = "http://auth-api:8000"
+      timeout = "30s"
+      [core.onboard]
+      enabled = true
+      auto_bootstrap_domain = ""
+
+  agent_toml:
+    content: |
+      [default.core]
+      keys_file = "/etc/dstack/appkeys.json"
+      compose_file = "/etc/dstack/app-compose.json"
+      sys_config_file = "/etc/dstack/sys-config.json"
+      data_disks = []
+      [internal]
+      address = "0.0.0.0"
+      port = 8070
+      reuse = true
+      [internal-v0]
+      address = "0.0.0.0"
+      port = 8080
+      reuse = true
+      [external]
+      address = "0.0.0.0"
+      port = 8090
+      reuse = true
+      [guest-api]
+      address = "unix:/tmp/guest-api.sock"
+      port = 8000
+      reuse = true
+
+  agent_start:
+    content: |
+      #!/bin/sh
+      # Write the three files the guest agent reads at start, then run it.
+      set -eu
+      d=/etc/dstack
+      t=$$(mktemp -d)
+
+      # app keys: a throwaway local CA. Required by the agent's startup, unused
+      # by the KMS (it only calls attest and info).
+      # PKCS#8 with the public key embedded: what rcgen (CaCert::new) parses.
+      openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out "$$t/ca.key"
+      openssl req -x509 -new -key "$$t/ca.key" -subj "/CN=poc-kms-guest-agent" -days 3650 \
+        -addext "basicConstraints=critical,CA:TRUE" -out "$$t/ca.crt"
+      jq -n --rawfile cert "$$t/ca.crt" --rawfile key "$$t/ca.key" '{
+        disk_crypt_key: "", env_crypt_key: "", k256_key: "", k256_signature: "",
+        gateway_app_id: "", ca_cert: $$cert, key_provider: {None: {key: $$key}}
+      }' > "$$d/appkeys.json"
+      rm -rf "$$t"
+
+      # The KMS takes os_image_hash for its own boot info (bootstrap and
+      # self-authorization against DstackKms) from this vm_config. Same value
+      # the app VMs report: sha256 of the SecretVM rootfs ISO.
+      os_image_hash=$$(sha256sum /dev/sr0 | cut -c1-64)
+      jq -n --arg h "$$os_image_hash" --arg cpus "$$(nproc)" '{
+        kms_urls: [], gateway_urls: [], pccs_url: null, docker_registry: null, host_api_url: null,
+        vm_config: ({os_image_hash: $$h, cpu_count: ($$cpus | tonumber)} | tojson)
+      }' > "$$d/sys-config.json"
+
+      echo '{"manifest_version": 2, "name": "secretvm-poc-kms", "runner": "docker-compose"}' > "$$d/app-compose.json"
+
+      exec dstack-guest-agent -c "$$d/dstack.toml"
