@@ -96,7 +96,7 @@ describe('SecretVM policy engine on anvil', () => {
 
   const t = () => base.tdx;
   const preimages = () => ({
-    compose: composePreimage(base.composeHash),
+    compose: composePreimage(base.composeHash, base.tdx.rtmr3Events.dockerFilesHash),
     image: imagePreimage(t().rtmr1, t().rtmr2, t().rtmr3Events.osImageHash),
     guest: guestPlatformPreimage(t().mrTd, t().rtmr0),
     hostPlatform: hostPlatformPreimage(t().mrSeam, t().teeTcbSvn, t().fmspc, t().pckTcb.components, t().pckTcb.pcesvn),
@@ -179,6 +179,8 @@ describe('SecretVM policy engine on anvil', () => {
       b.tdx.rtmr3Events.composeHash = hex(0x99, 32);
     }],
     ['compose differs from RTMR3', 'app.compose', (b) => (b.composeHash = hex(0x98, 32))],
+    ['docker-files added by the host', 'app.compose', (b) => (b.tdx.rtmr3Events.dockerFilesHash = hex(0xdf, 32))],
+    ['malformed docker-files hash', 'app.compose', (b) => (b.tdx.rtmr3Events.dockerFilesHash = hex(0xdf, 31))],
     ['debug TD', 'cpu.debug', (b) => (b.tdx.tdAttributes = '0100001000000000')],
     ['SEPT_VE_DISABLE off', 'cpu.debug', (b) => (b.tdx.tdAttributes = '0000000000000000')],
     ['TCB out of date', 'cpu.tcb', (b) => (b.tdx.tcbStatus = 'OutOfDate')],
@@ -258,6 +260,17 @@ describe('SecretVM policy engine on anvil', () => {
     expect(restored.policy!.policyVersion).toBe(before.policy!.policyVersion + 2);
     // Same entries and flags as before, but a different version.
     expect(restored.policy!.policyHash).not.toBe(revoked.policy!.policyHash);
+  });
+
+  test('compose with docker-files: only that exact pair is allowed', async () => {
+    const withFiles = mutate((b) => (b.tdx.rtmr3Events.dockerFilesHash = hex(0xd1, 32)));
+    expect((await decide(withFiles)).policy!.checks['app.compose']).toBe('fail');
+    await (await policy.approve(Kind.COMPOSE, composePreimage(base.composeHash, hex(0xd1, 32)))).wait();
+    expect((await decide(withFiles)).isAllowed).toBe(true);
+    const otherFiles = mutate((b) => (b.tdx.rtmr3Events.dockerFilesHash = hex(0xd2, 32)));
+    expect((await decide(otherFiles)).policy!.checks['app.compose']).toBe('fail');
+    // The entry without docker-files still covers VMs without them.
+    expect((await decide()).isAllowed).toBe(true);
   });
 
   test('a new image coexists with the old one', async () => {

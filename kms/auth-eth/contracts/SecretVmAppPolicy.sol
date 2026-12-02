@@ -16,7 +16,7 @@ import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 ///      same hash from the evidence and calls `isAllowed`.
 contract SecretVmAppPolicy is Ownable2Step, ERC165, IAppAuth {
     enum Kind {
-        COMPOSE,        // abi.encode(bytes32 composeHash)
+        COMPOSE,        // abi.encode(bytes32 composeHash, bytes32 dockerFilesHash); dockerFilesHash = 0: no docker-files
         IMAGE,          // abi.encode(bytes rtmr1, bytes rtmr2, bytes32 rootfsHash)
         GUEST_PLATFORM, // abi.encode(bytes mrtd, bytes rtmr0)
         HOST_PLATFORM,  // abi.encode(bytes mrSeam, bytes16 teeTcbSvn, bytes6 fmspc, uint8[16] tcbComponents, uint16 pceSvn)
@@ -102,15 +102,16 @@ contract SecretVmAppPolicy is Ownable2Step, ERC165, IAppAuth {
         return keccak256(preimage);
     }
 
-    /// @notice `DstackKms` compatibility: checks the compose hash only.
-    ///         The PoC policy engine never relies on this alone.
+    /// @notice `DstackKms` compatibility: checks the compose hash of an app
+    ///         without docker-files. The PoC policy engine never relies on
+    ///         this alone.
     function isAppAllowed(AppBootInfo calldata bootInfo)
         external
         view
         override
         returns (bool isAllowed_, string memory reason)
     {
-        bytes32 h = keccak256(abi.encode(bootInfo.composeHash));
+        bytes32 h = keccak256(abi.encode(bootInfo.composeHash, bytes32(0)));
         if (!allowed[Kind.COMPOSE][h]) {
             return (false, "Compose hash not allowed");
         }
@@ -138,7 +139,14 @@ contract SecretVmAppPolicy is Ownable2Step, ERC165, IAppAuth {
     ///      abi.decode reverts on malformed encodings; the re-encoding check
     ///      rejects trailing or non-canonical bytes.
     function _validate(Kind kind, bytes calldata p) internal pure {
-        if (kind == Kind.COMPOSE || kind == Kind.HOST) {
+        if (kind == Kind.COMPOSE) {
+            // The docker-files archive is measured into RTMR3 next to the
+            // compose file and changes what the app runs, so it is approved
+            // together with it.
+            (bytes32 compose, bytes32 dockerFiles) = abi.decode(p, (bytes32, bytes32));
+            if (compose == bytes32(0)) revert InvalidPreimage(kind, "zero compose hash");
+            _canonical(kind, p, abi.encode(compose, dockerFiles));
+        } else if (kind == Kind.HOST) {
             bytes32 v = abi.decode(p, (bytes32));
             if (v == bytes32(0)) revert InvalidPreimage(kind, "zero value");
             _canonical(kind, p, abi.encode(v));

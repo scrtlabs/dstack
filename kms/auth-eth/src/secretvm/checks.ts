@@ -100,7 +100,8 @@ export const CHECKS: Array<[string, Check]> = [
     async (b, p) => {
       const event = norm(b.tdx.rtmr3Events.composeHash);
       if (norm(b.composeHash) !== event) return fail('compose hash differs from the RTMR3 event');
-      return approved(p, Kind.COMPOSE, () => composePreimage(event), 'COMPOSE');
+      const files = b.tdx.rtmr3Events.dockerFilesHash;
+      return approved(p, Kind.COMPOSE, () => composePreimage(event, files), 'COMPOSE (compose, docker-files)');
     },
   ],
   [

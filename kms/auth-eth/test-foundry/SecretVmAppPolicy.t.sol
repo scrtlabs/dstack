@@ -53,7 +53,7 @@ contract SecretVmAppPolicyTest is Test {
     }
 
     function test_onlyOwnerCanChangePolicy() public {
-        bytes memory p = abi.encode(keccak256("compose"));
+        bytes memory p = abi.encode(keccak256("compose"), bytes32(0));
         vm.startPrank(other);
         vm.expectRevert();
         policy.approve(SecretVmAppPolicy.Kind.COMPOSE, p);
@@ -77,7 +77,7 @@ contract SecretVmAppPolicyTest is Test {
 
     function test_approveEachKind() public {
         bytes[7] memory ps = [
-            abi.encode(keccak256("compose")),
+            abi.encode(keccak256("compose"), bytes32(0)),
             _image(1),
             abi.encode(_mr(3), _mr(4)),
             _hostPlatform(),
@@ -101,8 +101,8 @@ contract SecretVmAppPolicyTest is Test {
 
     function test_kindsAreSeparateNamespaces() public {
         bytes memory p = abi.encode(keccak256("same"));
-        _approve(SecretVmAppPolicy.Kind.COMPOSE, p);
-        assertFalse(policy.isAllowed(SecretVmAppPolicy.Kind.HOST, keccak256(p)));
+        _approve(SecretVmAppPolicy.Kind.HOST, p);
+        assertFalse(policy.isAllowed(SecretVmAppPolicy.Kind.COMPOSE, keccak256(p)));
     }
 
     function test_doubleApproveReverts() public {
@@ -204,7 +204,7 @@ contract SecretVmAppPolicyTest is Test {
     }
 
     function test_rejectsZeroAndEmptyValues() public {
-        _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(bytes32(0)));
+        _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(bytes32(0), keccak256("files")));
         _expectInvalid(SecretVmAppPolicy.Kind.HOST, abi.encode(bytes32(0)));
         _expectInvalid(SecretVmAppPolicy.Kind.IMAGE, abi.encode(_mr(1), _mr(2), bytes32(0)));
         _expectInvalid(SecretVmAppPolicy.Kind.GPU_PROFILE, abi.encode("NVIDIA B200", "", "97.00"));
@@ -215,7 +215,8 @@ contract SecretVmAppPolicyTest is Test {
 
     function test_rejectsMalformedAndTrailingBytes() public {
         _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, hex"1234");
-        _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, abi.encodePacked(abi.encode(keccak256("c")), uint256(1)));
+        _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, abi.encodePacked(abi.encode(keccak256("c"), bytes32(0)), uint256(1)));
+        _expectInvalid(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(keccak256("c"))); // old single-field form
         _expectInvalid(SecretVmAppPolicy.Kind.GUEST_PLATFORM, abi.encodePacked(abi.encode(_mr(1), _mr(2)), bytes32(0)));
     }
 
@@ -229,9 +230,25 @@ contract SecretVmAppPolicyTest is Test {
         assertFalse(ok);
         assertEq(reason, "Compose hash not allowed");
 
-        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose));
+        // An entry with docker-files does not satisfy the compose-only check.
+        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose, keccak256("files")));
+        (ok, ) = policy.isAppAllowed(info);
+        assertFalse(ok);
+
+        _approve(SecretVmAppPolicy.Kind.COMPOSE, abi.encode(compose, bytes32(0)));
         (ok, ) = policy.isAppAllowed(info);
         assertTrue(ok);
+    }
+
+    function test_composeAndDockerFilesAreOneEntry() public {
+        bytes32 compose = keccak256("compose");
+        bytes memory withFiles = abi.encode(compose, keccak256("files-v1"));
+        _approve(SecretVmAppPolicy.Kind.COMPOSE, withFiles);
+        assertTrue(policy.isAllowed(SecretVmAppPolicy.Kind.COMPOSE, keccak256(withFiles)));
+        // Same compose, other docker-files: a different, unapproved entry.
+        assertFalse(policy.isAllowed(SecretVmAppPolicy.Kind.COMPOSE, keccak256(abi.encode(compose, keccak256("files-v2")))));
+        // Same compose without docker-files: also a different entry.
+        assertFalse(policy.isAllowed(SecretVmAppPolicy.Kind.COMPOSE, keccak256(abi.encode(compose, bytes32(0)))));
     }
 
     function test_supportsIAppAuth() public view {

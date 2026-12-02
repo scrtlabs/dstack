@@ -31,8 +31,14 @@ export function hexBytes(hex: string, len?: number, what = 'value'): string {
 
 export const isZero = (hex: string): boolean => /^(0x)?0*$/.test(hex);
 
-export function composePreimage(composeHash: string): string {
-  return coder.encode(['bytes32'], [hexBytes(composeHash, 32, 'compose hash')]);
+/**
+ * COMPOSE entry: the compose hash and the docker-files hash from RTMR3.
+ * An app without docker-files has no `docker-files-hash` event; that is
+ * encoded as a zero hash.
+ */
+export function composePreimage(composeHash: string, dockerFilesHash = ''): string {
+  const files = dockerFilesHash === '' || dockerFilesHash === '0x' ? ethers.ZeroHash : hexBytes(dockerFilesHash, 32, 'docker-files hash');
+  return coder.encode(['bytes32', 'bytes32'], [hexBytes(composeHash, 32, 'compose hash'), files]);
 }
 
 export function imagePreimage(rtmr1: string, rtmr2: string, rootfsHash: string): string {
