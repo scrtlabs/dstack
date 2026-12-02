@@ -18,6 +18,8 @@ use tracing::{info, warn};
 mod config;
 // mod ct_log;
 mod crypto;
+mod decision_log;
+mod decision_log_http;
 mod main_service;
 mod onboard_service;
 
@@ -109,7 +111,22 @@ async fn main() -> Result<()> {
     }
 
     let pccs_url = config.pccs_url.clone();
+    let heartbeat = config.decision_log.heartbeat;
     let state = main_service::KmsState::new(config).context("Failed to initialize KMS state")?;
+    let decision_log = state.decision_log().cloned();
+    if let Some(log) = decision_log.clone() {
+        info!("Decision log epoch {} (key {})", log.epoch(), log.address());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(heartbeat);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Err(err) = log.heartbeat() {
+                    warn!("decision log heartbeat failed: {err:#}");
+                }
+            }
+        });
+    }
     let figment = figment
         .clone()
         .merge(Serialized::defaults(figment.find_value("rpc")?));
@@ -123,7 +140,18 @@ async fn main() -> Result<()> {
             "/prpc",
             ra_rpc::prpc_routes!(KmsState, RpcHandler, trim: "KMS."),
         )
+        .mount(
+            "/log",
+            rocket::routes![
+                decision_log_http::get_log,
+                decision_log_http::get_epochs,
+                decision_log_http::get_key
+            ],
+        )
         .manage(state);
+    if let Some(log) = decision_log {
+        rocket = rocket.attach(decision_log_http::PreHandlerDenials { log });
+    }
 
     let verifier = QuoteVerifier::new(pccs_url);
     rocket = rocket.manage(verifier);

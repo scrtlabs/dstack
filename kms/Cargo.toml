@@ -42,7 +42,7 @@ ring.workspace = true
 safe-write.workspace = true
 serde_json.workspace = true
 dstack-types.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "time"] }
 tempfile.workspace = true
 serde-duration.workspace = true
 dcap-qvl.workspace = true

@@ -38,6 +38,8 @@ pub(crate) struct KmsConfig {
     pub auth_api: AuthApi,
     pub onboard: OnboardConfig,
     pub image: ImageConfig,
+    #[serde(default)]
+    pub decision_log: DecisionLogConfig,
     #[serde(with = "serde_human_bytes")]
     pub admin_token_hash: Vec<u8>,
 }
@@ -114,6 +116,25 @@ pub(crate) struct Webhook {
     pub url: String,
 }
 
+/// Signed decision log (Nebius PoC, plan 2.5). Required with `secretvm-policy`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DecisionLogConfig {
+    pub enabled: bool,
+    pub dir: PathBuf,
+    #[serde(with = "serde_duration")]
+    pub heartbeat: Duration,
+}
+
+impl Default for DecisionLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::from("/var/lib/kms/decision-log"),
+            heartbeat: Duration::from_secs(300),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SecretvmPolicy {
     pub url: String,
@@ -151,5 +172,7 @@ mod tests {
         };
         assert_eq!(secretvm_policy.url, "http://auth-api:8000");
         assert_eq!(secretvm_policy.timeout, Duration::from_secs(30));
+        assert!(!cfg.decision_log.enabled);
+        assert_eq!(cfg.decision_log.heartbeat, Duration::from_secs(300));
     }
 }

@@ -27,6 +27,12 @@ cert_dir = "/etc/kms/certs"
 subject_postfix = ".dstack"
 admin_token_hash = ""
 
+# Signed decision log (Nebius PoC). Required with auth_api type "secretvm-policy".
+[core.decision_log]
+enabled = false
+dir = "/var/lib/kms/decision-log"
+heartbeat = "5m"
+
 [core.image]
 verify = true
 cache_dir = "/usr/share/dstack/images"
