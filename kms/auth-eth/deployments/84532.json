@@ -1,0 +1,8 @@
+{
+  "chainId": 84532,
+  "dstackKms": "0x2FD2355B1513902162828481cE65e61ef6d707C6",
+  "dstackKmsBlock": 66872301,
+  "secretVmAppPolicy": "0x8D16bE659240976E22CD552866Cec330915C2685",
+  "secretVmAppPolicyBlock": 66872308,
+  "owner": "0x3B6456822DEc9810D1da7e4650fcF113A632505e"
+}

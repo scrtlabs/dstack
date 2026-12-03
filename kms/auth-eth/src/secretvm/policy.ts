@@ -48,6 +48,8 @@ const coder = ethers.AbiCoder.defaultAbiCoder();
 export class PolicyReader {
   private snapshots = new Map<string, { at: number; view: PolicyView }>();
   private hashes = new Map<string, string>();
+  private scans = new Map<string, ScanState>();
+  private locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private provider: ethers.Provider,
@@ -107,53 +109,88 @@ export class PolicyReader {
     const key = `${contract}:${version}`;
     const known = this.hashes.get(key);
     if (known) return known;
+    // One scan per contract at a time: the scan state is shared.
+    const prev = this.locks.get(contract) ?? Promise.resolve();
+    const run = prev.then(() => this.policyHashLocked(contract, version, block));
+    this.locks.set(contract, run.catch(() => undefined));
+    return run;
+  }
 
-    const policy = SecretVmAppPolicy__factory.connect(contract, this.provider);
+  private async policyHashLocked(contract: string, version: number, block: number): Promise<string> {
+    const key = `${contract}:${version}`;
+    const known = this.hashes.get(key);
+    if (known) return known;
+
+    // Events are folded into a per-contract state and only new blocks are
+    // fetched, so a policy change costs a few eth_getLogs calls instead of a
+    // rescan from logsFromBlock (public RPCs cap the range, e.g. 200 blocks on
+    // sepolia.base.org). If the state is already past `block` (a read at an
+    // older block), fold into a fresh state instead.
     const from = this.opts.logsFromBlock ?? 0;
-    const chunk = this.opts.logsChunk ?? 10_000;
-    const logs: ethers.Log[] = [];
-    for (let start = from; start <= block; start += chunk) {
-      const end = Math.min(block, start + chunk - 1);
-      logs.push(...(await this.provider.getLogs({ address: contract, fromBlock: start, toBlock: end })));
+    let state = this.scans.get(contract);
+    const fresh = (): ScanState => ({ scannedTo: from - 1, active: new Set(), lastVersion: 0 });
+    if (!state) {
+      state = fresh();
+      this.scans.set(contract, state);
+    } else if (state.scannedTo > block) {
+      state = fresh();
     }
+    await this.scan(contract, state, block);
 
-    const active = new Set<string>();
-    let flags: unknown[] | undefined;
-    let lastVersion = 0;
-    for (const log of logs) {
-      const ev = policy.interface.parseLog(log);
-      if (!ev) continue;
-      if (ev.name === 'Approved') {
-        active.add(`${Number(ev.args.kind)}:${ev.args.valueHash}`);
-        lastVersion = Number(ev.args.version);
-      } else if (ev.name === 'Revoked') {
-        active.delete(`${Number(ev.args.kind)}:${ev.args.valueHash}`);
-        lastVersion = Number(ev.args.version);
-      } else if (ev.name === 'FlagsChanged') {
-        flags = [...ev.args.newFlags];
-        lastVersion = Number(ev.args.version);
-      }
-    }
-    if (lastVersion !== version || flags === undefined) {
+    if (state.lastVersion !== version || state.flags === undefined) {
       throw new Error(
         `policy events of ${contract} do not match policyVersion ${version} ` +
-          `(events give ${lastVersion}); check logsFromBlock`,
+          `(events give ${state.lastVersion}); check logsFromBlock`,
       );
     }
     const network = await this.provider.getNetwork();
-    const entries = [...active].sort().map((e) => {
+    const entries = [...state.active].sort().map((e) => {
       const [kind, h] = e.split(':');
       return coder.encode(['uint8', 'bytes32'], [Number(kind), h]);
     });
     const hash = ethers.keccak256(
       coder.encode(
         ['uint256', 'address', 'uint64', 'bool[5]', 'bytes[]'],
-        [network.chainId, contract, version, flags, entries],
+        [network.chainId, contract, version, state.flags, entries],
       ),
     );
     this.hashes.set(key, hash);
     return hash;
   }
+
+  /** Fetch events of (state.scannedTo, block] and fold them into `state`. */
+  private async scan(contract: string, state: ScanState, block: number): Promise<void> {
+    const policy = SecretVmAppPolicy__factory.connect(contract, this.provider);
+    const chunk = this.opts.logsChunk ?? 10_000;
+    for (let start = state.scannedTo + 1; start <= block; start += chunk) {
+      const end = Math.min(block, start + chunk - 1);
+      const logs = await this.provider.getLogs({ address: contract, fromBlock: start, toBlock: end });
+      for (const log of logs) {
+        const ev = policy.interface.parseLog(log);
+        if (!ev) continue;
+        if (ev.name === 'Approved') {
+          state.active.add(`${Number(ev.args.kind)}:${ev.args.valueHash}`);
+          state.lastVersion = Number(ev.args.version);
+        } else if (ev.name === 'Revoked') {
+          state.active.delete(`${Number(ev.args.kind)}:${ev.args.valueHash}`);
+          state.lastVersion = Number(ev.args.version);
+        } else if (ev.name === 'FlagsChanged') {
+          state.flags = [...ev.args.newFlags];
+          state.lastVersion = Number(ev.args.version);
+        }
+      }
+      // Advance only after a whole chunk is folded in: a failed call leaves
+      // the state consistent and the next read resumes from here.
+      state.scannedTo = end;
+    }
+  }
+}
+
+interface ScanState {
+  scannedTo: number;
+  active: Set<string>;
+  flags?: unknown[];
+  lastVersion: number;
 }
 
 export { Kind };

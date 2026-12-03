@@ -3,7 +3,7 @@
 // Policy engine against real contracts on anvil: SecretVmAppPolicy (the app,
 // owned by the "customer") and DstackKms (app registry).
 
-import { afterAll, beforeAll, describe, expect, test } from '@jest/globals';
+import { afterAll, beforeAll, describe, expect, jest, test } from '@jest/globals';
 import { ethers } from 'ethers';
 import { Anvil, startAnvil } from './anvil';
 import { SecretVmAppPolicy__factory } from '../typechain-types/factories/contracts/SecretVmAppPolicy__factory';
@@ -308,5 +308,26 @@ describe('SecretVM policy engine on anvil', () => {
     // At the old block the entry is still approved.
     expect(await policy.isAllowed(Kind.COMPOSE, valueHash(preimages().compose), { blockTag: block })).toBe(true);
     await (await policy.approve(Kind.COMPOSE, preimages().compose)).wait();
+  });
+
+  test('policy events are scanned incrementally; the hash equals a full rescan', async () => {
+    const addr = await policy.getAddress();
+    const reader = new PolicyReader(anvil.provider, { cacheMs: 0, logsChunk: 2 });
+    const first = await reader.read(addr);
+
+    const newImage = imagePreimage(hex(0x31, 48), hex(0x32, 48), hex(0xf7, 32));
+    await (await policy.approve(Kind.IMAGE, newImage)).wait();
+    const spy = jest.spyOn(anvil.provider, 'getLogs');
+    const second = await reader.read(addr);
+    const calls = spy.mock.calls.length;
+    spy.mockRestore();
+    // Only the blocks after the first read, in chunks of 2.
+    expect(calls).toBeLessThanOrEqual(Math.ceil((second.block - first.block) / 2));
+    expect(second.version).toBe(first.version + 1);
+
+    const full = await new PolicyReader(anvil.provider, { cacheMs: 0 }).read(addr);
+    expect(second.hash).toBe(full.hash);
+    expect(second.hash).not.toBe(first.hash);
+    await (await policy.revoke(Kind.IMAGE, valueHash(newImage))).wait();
   });
 });
