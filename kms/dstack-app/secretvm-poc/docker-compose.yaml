@@ -8,9 +8,8 @@
 #   guest-agent  gives the KMS its own TDX quote and vm_config (attest, info).
 #                Internal only.
 #
-# Fill in before deploying:
-#   KMS_CONTRACT_ADDR   DstackKms proxy on Base Sepolia (deploy first, see
-#                       kms/auth-eth/README and the PoC runbook).
+# Contracts: the Base Sepolia deployment in kms/auth-eth/deployments/84532.json
+# (scripts/deploy-secretvm-poc.sh).
 #
 # Nothing secret lives in this file. The KMS root keys are generated at
 # bootstrap and stay on the encrypted VM disk (volume kms-certs). The guest
@@ -22,7 +21,7 @@ x-build: &build
   # a cache hit and the Rust workspace is compiled once.
   context: .
   args:
-    DSTACK_COMMIT: 36708e909ee0643e3d56de79588c48467388833d
+    DSTACK_COMMIT: b75459ad048c8fee1efa9c831f175b3bf5dcf835
   dockerfile_inline: |
     FROM rust:1.92-slim-bookworm
     ARG DSTACK_COMMIT
@@ -61,7 +60,7 @@ services:
     build:
       context: .
       args:
-        DSTACK_COMMIT: 36708e909ee0643e3d56de79588c48467388833d
+        DSTACK_COMMIT: b75459ad048c8fee1efa9c831f175b3bf5dcf835
       dockerfile_inline: |
         FROM node:20-alpine
         ARG DSTACK_COMMIT
@@ -75,7 +74,11 @@ services:
       - HOST=0.0.0.0
       - PORT=8000
       - ETH_RPC_URL=https://sepolia.base.org
-      - KMS_CONTRACT_ADDR=0x0000000000000000000000000000000000000000 # TODO: DstackKms proxy
+      - KMS_CONTRACT_ADDR=0x2FD2355B1513902162828481cE65e61ef6d707C6 # DstackKms proxy
+      # sepolia.base.org caps eth_getLogs at 200 blocks. Policy events are
+      # replayed from the first SecretVmAppPolicy deployment (0x8D16bE65...).
+      - SECRETVM_POLICY_LOGS_FROM_BLOCK=66872308
+      - SECRETVM_POLICY_LOGS_CHUNK=200
       # Read the policy 2 blocks behind head, so a reorg cannot flip a decision.
       - SECRETVM_POLICY_CONFIRMATIONS=2
     restart: unless-stopped
