@@ -94,6 +94,10 @@ services:
       - /etc/tdx-attest.conf:/etc/tdx-attest.conf:ro
       - /sys:/sys
       - /run/log/dstack:/run/log/dstack
+      # RTMR3 event log. The SecretVM initramfs dstack-util (an older version)
+      # writes it here, not to /run/log/dstack/runtime_events.log; without it
+      # the quote has no runtime events and the KMS fails with "RTMR3 mismatch".
+      - /run/log/tdx_mr3:/run/log/tdx_mr3:ro
     configs:
       - source: agent_toml
         target: /etc/dstack/dstack.toml
