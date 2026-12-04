@@ -193,6 +193,11 @@ configs:
         kms_urls: [], gateway_urls: [], pccs_url: null, docker_registry: null, host_api_url: null,
         vm_config: ({os_image_hash: $$h, cpu_count: ($$cpus | tonumber)} | tojson)
       }' > "$$d/sys-config.json"
+      # The agent embeds vm_config into every attestation from this fixed path
+      # (where dstack OS keeps it), not from sys_config_file. Without it the
+      # KMS self-check sends an empty os_image_hash and DstackKms denies it.
+      mkdir -p /dstack/.host-shared
+      cp "$$d/sys-config.json" /dstack/.host-shared/.sys-config.json
 
       echo '{"manifest_version": 2, "name": "secretvm-poc-kms", "runner": "docker-compose"}' > "$$d/app-compose.json"
 
