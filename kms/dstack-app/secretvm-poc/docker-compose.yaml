@@ -26,7 +26,7 @@ x-build: &build
   # a cache hit and the Rust workspace is compiled once.
   context: .
   args:
-    dstack_commit: b75459ad048c8fee1efa9c831f175b3bf5dcf835
+    dstack_commit: 62f7d9ae108577de662178616d5e09712939f798
   dockerfile_inline: |
     FROM rust:1.92-slim-bookworm
     ARG dstack_commit
@@ -64,7 +64,7 @@ services:
     build:
       context: .
       args:
-        dstack_commit: b75459ad048c8fee1efa9c831f175b3bf5dcf835
+        dstack_commit: 62f7d9ae108577de662178616d5e09712939f798
       dockerfile_inline: |
         FROM node:20-alpine
         ARG dstack_commit
@@ -73,16 +73,17 @@ services:
         RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$dstack_commit"
         WORKDIR /src/kms/auth-eth
         RUN npm ci && npx tsc --project tsconfig.json
-        # KMS_CONTRACT_ADDR: the DstackKms proxy. sepolia.base.org caps
-        # eth_getLogs at 200 blocks; policy events are replayed from the first
-        # SecretVmAppPolicy deployment (0x8D16bE65...). The policy is read 2
-        # blocks behind head, so a reorg cannot flip a decision.
+        # KMS_CONTRACT_ADDR: the DstackKms proxy. Policy events are replayed
+        # from the first SecretVmAppPolicy deployment (0x8D16bE65...).
+        # publicnode serves eth_getLogs over 50000 blocks (sepolia.base.org:
+        # 200, too few to replay the history). The policy is read 2 blocks
+        # behind head, so a reorg cannot flip a decision.
         ENV HOST=0.0.0.0 \
             PORT=8000 \
-            ETH_RPC_URL=https://sepolia.base.org \
+            ETH_RPC_URL=https://base-sepolia-rpc.publicnode.com \
             KMS_CONTRACT_ADDR=0x2FD2355B1513902162828481cE65e61ef6d707C6 \
             SECRETVM_POLICY_LOGS_FROM_BLOCK=66872308 \
-            SECRETVM_POLICY_LOGS_CHUNK=200 \
+            SECRETVM_POLICY_LOGS_CHUNK=50000 \
             SECRETVM_POLICY_CONFIRMATIONS=2
         CMD ["node", "dist/src/main.js"]
     restart: unless-stopped
