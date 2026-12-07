@@ -330,4 +330,27 @@ describe('SecretVM policy engine on anvil', () => {
     expect(second.hash).not.toBe(first.hash);
     await (await policy.revoke(Kind.IMAGE, valueHash(newImage))).wait();
   });
+
+  test('a failed eth_getLogs call is retried, not turned into an error', async () => {
+    const addr = await policy.getAddress();
+    const expected = await new PolicyReader(anvil.provider, { cacheMs: 0 }).read(addr);
+    const spy = jest.spyOn(anvil.provider, 'getLogs');
+    spy.mockRejectedValueOnce(new Error('25/second request limit reached'));
+    spy.mockRejectedValueOnce(new Error('25/second request limit reached'));
+    try {
+      const view = await new PolicyReader(anvil.provider, { cacheMs: 0, logsRetryDelayMs: 1 }).read(addr);
+      expect(view.hash).toBe(expected.hash);
+    } finally {
+      spy.mockRestore();
+    }
+    const spy2 = jest.spyOn(anvil.provider, 'getLogs').mockRejectedValue(new Error('down'));
+    try {
+      await expect(
+        new PolicyReader(anvil.provider, { cacheMs: 0, logsRetries: 2, logsRetryDelayMs: 1 }).read(addr),
+      ).rejects.toThrow('down');
+      expect(spy2.mock.calls.length).toBe(3);
+    } finally {
+      spy2.mockRestore();
+    }
+  });
 });

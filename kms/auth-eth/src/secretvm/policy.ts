@@ -41,6 +41,10 @@ export interface PolicyReaderOptions {
   logsFromBlock?: number;
   /** Max blocks per eth_getLogs call. */
   logsChunk?: number;
+  /** Retries of a failed eth_getLogs call (public RPCs rate-limit bursts). */
+  logsRetries?: number;
+  /** First retry delay in ms; doubles on each retry. */
+  logsRetryDelayMs?: number;
 }
 
 const coder = ethers.AbiCoder.defaultAbiCoder();
@@ -164,7 +168,7 @@ export class PolicyReader {
     const chunk = this.opts.logsChunk ?? 10_000;
     for (let start = state.scannedTo + 1; start <= block; start += chunk) {
       const end = Math.min(block, start + chunk - 1);
-      const logs = await this.provider.getLogs({ address: contract, fromBlock: start, toBlock: end });
+      const logs = await this.getLogs(contract, start, end);
       for (const log of logs) {
         const ev = policy.interface.parseLog(log);
         if (!ev) continue;
@@ -182,6 +186,20 @@ export class PolicyReader {
       // Advance only after a whole chunk is folded in: a failed call leaves
       // the state consistent and the next read resumes from here.
       state.scannedTo = end;
+    }
+  }
+
+  private async getLogs(contract: string, fromBlock: number, toBlock: number): Promise<ethers.Log[]> {
+    const retries = this.opts.logsRetries ?? 4;
+    let delay = this.opts.logsRetryDelayMs ?? 500;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.provider.getLogs({ address: contract, fromBlock, toBlock });
+      } catch (e) {
+        if (attempt >= retries) throw e;
+        await new Promise((r) => setTimeout(r, delay));
+        delay *= 2;
+      }
     }
   }
 }
