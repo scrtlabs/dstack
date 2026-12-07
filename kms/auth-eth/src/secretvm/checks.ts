@@ -7,6 +7,8 @@
 import {
   Kind,
   composePreimage,
+  gpuHostPreimage,
+  gpuProfilePreimage,
   guestPlatformPreimage,
   hostPlatformPreimage,
   hostPreimage,
@@ -15,7 +17,7 @@ import {
   valueHash,
 } from './preimage';
 import { PolicyView } from './policy';
-import { CheckResult, SecretVmBootInfo } from './types';
+import { CheckResult, GpuSummary, SecretVmBootInfo } from './types';
 
 export interface CheckOutcome {
   name: string;
@@ -23,7 +25,16 @@ export interface CheckOutcome {
   reason?: string;
 }
 
-type Check = (b: SecretVmBootInfo, p: PolicyView) => Promise<Omit<CheckOutcome, 'name'>>;
+/**
+ * Inputs computed once per request and shared by several checks. `gpu` is
+ * absent when the request carried no GPU evidence; `error` is set when it
+ * carried evidence that did not verify.
+ */
+export interface CheckContext {
+  gpu?: { summary?: GpuSummary; error?: string };
+}
+
+type Check = (b: SecretVmBootInfo, p: PolicyView, ctx: CheckContext) => Promise<Omit<CheckOutcome, 'name'>>;
 
 const pass = () => ({ result: 'pass' as const });
 const fail = (reason: string) => ({ result: 'fail' as const, reason });
@@ -134,19 +145,47 @@ export const CHECKS: Array<[string, Check]> = [
   ],
   [
     'gpu.present',
-    async (_b, p) => {
-      // GPU evidence (K2/A3) is not wired yet. Fail closed when required.
-      if (p.flags.requireGpu) return fail('requireGpu is set and GPU evidence is not supported yet');
-      return skip('requireGpu is off');
+    async (_b, p, ctx) => {
+      if (!ctx.gpu) return p.flags.requireGpu ? fail('requireGpu is set and the request has no GPU evidence') : skip('no GPU evidence and requireGpu is off');
+      // Evidence that was sent must verify, required or not.
+      if (ctx.gpu.error) return fail(ctx.gpu.error);
+      return pass();
+    },
+  ],
+  [
+    'gpu.profile',
+    async (_b, p, ctx) => {
+      const gpus = ctx.gpu?.summary?.gpus;
+      if (!gpus) return skip('no verified GPU evidence');
+      const missing: string[] = [];
+      for (const g of gpus) {
+        const h = valueHash(gpuProfilePreimage(g.hwmodel, g.driverVersion, g.vbiosVersion));
+        if (!(await p.isAllowed(Kind.GPU_PROFILE, h))) missing.push(`${g.id} ${g.hwmodel}/${g.driverVersion}/${g.vbiosVersion} (${h})`);
+      }
+      return missing.length ? fail(`no approved GPU_PROFILE (model, driver, VBIOS) entry for ${missing.join(', ')}`) : pass();
+    },
+  ],
+  [
+    'gpu.host',
+    async (_b, p, ctx) => {
+      if (!p.flags.enforceGpuHostAllowlist) return skip('enforceGpuHostAllowlist is off');
+      const gpus = ctx.gpu?.summary?.gpus;
+      if (!gpus) return p.flags.requireGpu ? fail('no verified GPU evidence') : skip('no verified GPU evidence');
+      const missing: string[] = [];
+      for (const g of gpus) {
+        const h = valueHash(gpuHostPreimage(g.ueid));
+        if (!(await p.isAllowed(Kind.GPU_HOST, h))) missing.push(`${g.id} (${h})`);
+      }
+      return missing.length ? fail(`no approved GPU_HOST (UEID) entry for ${missing.join(', ')}`) : pass();
     },
   ],
 ];
 
-export async function runChecks(b: SecretVmBootInfo, p: PolicyView): Promise<CheckOutcome[]> {
+export async function runChecks(b: SecretVmBootInfo, p: PolicyView, ctx: CheckContext = {}): Promise<CheckOutcome[]> {
   const out: CheckOutcome[] = [];
   for (const [name, check] of CHECKS) {
     try {
-      out.push({ name, ...(await check(b, p)) });
+      out.push({ name, ...(await check(b, p, ctx)) });
     } catch (e) {
       out.push({ name, result: 'fail', reason: (e as Error).message });
     }

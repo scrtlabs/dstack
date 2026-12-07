@@ -8,6 +8,7 @@ import { BootInfo, BootResponse } from './types';
 import { ethers } from 'ethers';
 import { PolicyReader } from './secretvm/policy';
 import { SecretVmPolicyEngine } from './secretvm/engine';
+import { GpuVerifier } from './secretvm/gpu';
 import { SecretVmBootInfo, SecretVmBootResponse } from './secretvm/types';
 
 declare module 'fastify' {
@@ -63,7 +64,11 @@ export async function build(): Promise<FastifyInstance> {
     logsFromBlock: env('SECRETVM_POLICY_LOGS_FROM_BLOCK'),
     logsChunk: env('SECRETVM_POLICY_LOGS_CHUNK'),
   });
-  server.decorate('secretvm', new SecretVmPolicyEngine(reader, () => server.ethereum.getGatewayAppId()));
+  const gpuVerifier = new GpuVerifier({
+    nrasUrl: process.env.SECRETVM_NRAS_URL || undefined,
+    jwksUrl: process.env.SECRETVM_NRAS_JWKS_URL || undefined,
+  });
+  server.decorate('secretvm', new SecretVmPolicyEngine(reader, () => server.ethereum.getGatewayAppId(), gpuVerifier));
 
   server.get('/', async (request, reply) => {
     const batch = await Promise.all([
@@ -134,6 +139,9 @@ export async function build(): Promise<FastifyInstance> {
     Body: SecretVmBootInfo;
     Reply: SecretVmBootResponse;
   }>('/secretvm/bootAuth/app', {
+    // GPU evidence (certificate chains and reports for up to 8 GPUs) can go
+    // past fastify's 1 MiB default.
+    bodyLimit: 8 * 1024 * 1024,
     schema: {
       body: {
         type: 'object',

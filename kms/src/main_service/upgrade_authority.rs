@@ -45,6 +45,47 @@ pub(crate) struct BootInfo {
     /// Why `tdx` could not be extracted, if it could not.
     #[serde(skip)]
     pub tdx_error: Option<String>,
+    /// GPU evidence from GetAppKey, for the SecretVM policy engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuEvidence>,
+}
+
+/// The guest's GPU evidence and the nonce it must carry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GpuEvidence {
+    /// sha256("secretvm-gpu-nonce:" || SPKI of the verified client cert).
+    #[serde(with = "hex_bytes")]
+    pub expected_nonce: Vec<u8>,
+    /// The NRAS request JSON exactly as the guest sent it.
+    pub evidence: String,
+}
+
+impl GpuEvidence {
+    pub const NONCE_TAG: &'static [u8] = b"secretvm-gpu-nonce:";
+
+    pub fn expected_nonce(client_spki_der: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(Self::NONCE_TAG);
+        h.update(client_spki_der);
+        h.finalize().to_vec()
+    }
+
+    /// None when the guest sent no evidence. Evidence without a verified
+    /// client key cannot be bound to the request and is an error.
+    pub fn from_request(evidence: &str, client_spki_der: Option<&[u8]>) -> Result<Option<Self>> {
+        if evidence.is_empty() {
+            return Ok(None);
+        }
+        let Some(spki) = client_spki_der else {
+            bail!("GPU evidence without an attested client certificate");
+        };
+        Ok(Some(Self {
+            expected_nonce: Self::expected_nonce(spki),
+            evidence: evidence.to_string(),
+        }))
+    }
 }
 
 pub(crate) fn build_boot_info(
@@ -87,6 +128,7 @@ pub(crate) fn build_boot_info(
         advisory_ids,
         tdx,
         tdx_error,
+        gpu: None,
     })
 }
 
@@ -355,7 +397,44 @@ mod secretvm_policy_tests {
             advisory_ids: vec![],
             tdx: with_tdx.then(|| TdxEvidence::from_quote(&quote).unwrap()),
             tdx_error: (!with_tdx).then(|| "no PCK certificate".to_string()),
+            gpu: None,
         }
+    }
+
+    #[test]
+    fn gpu_nonce_is_bound_to_the_client_key() {
+        // Same as the guest: sha256("secretvm-gpu-nonce:" || SPKI DER).
+        // printf 'secretvm-gpu-nonce:\x01\x02\x03' | sha256sum
+        let n = GpuEvidence::expected_nonce(&[1, 2, 3]);
+        assert_eq!(
+            hex::encode(&n),
+            "a4aff858935ade357c8444f16e32a94191e376fc766774fce812c21e718d1cf2"
+        );
+        assert_ne!(n, GpuEvidence::expected_nonce(&[1, 2, 4]));
+    }
+
+    #[test]
+    fn gpu_evidence_needs_an_attested_client_key() {
+        assert!(GpuEvidence::from_request("", None).unwrap().is_none());
+        assert!(GpuEvidence::from_request("{}", None).is_err());
+        let g = GpuEvidence::from_request("{\"nonce\":\"x\"}", Some(&[1, 2, 3]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.expected_nonce, GpuEvidence::expected_nonce(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn gpu_field_reaches_the_policy_engine_only_when_present() {
+        let mut b = boot_info(true);
+        let v = serde_json::to_value(&b).unwrap();
+        assert!(v.get("gpu").is_none());
+        b.gpu = GpuEvidence::from_request("{}", Some(&[9])).unwrap();
+        let v = serde_json::to_value(&b).unwrap();
+        assert_eq!(v["gpu"]["evidence"], "{}");
+        assert_eq!(
+            v["gpu"]["expectedNonce"],
+            hex::encode(GpuEvidence::expected_nonce(&[9]))
+        );
     }
 
     /// One-shot HTTP server answering every request with `status` and `body`,

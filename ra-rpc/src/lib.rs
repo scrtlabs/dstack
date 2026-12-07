@@ -57,6 +57,9 @@ pub struct CallContext<'a, State> {
     pub remote_endpoint: Option<RemoteEndpoint>,
     pub remote_app_id: Option<Vec<u8>>,
     pub remote_app_info: Option<AppInfo>,
+    /// DER SubjectPublicKeyInfo of the client certificate whose attestation
+    /// verified (`attestation` is bound to this key). None without one.
+    pub remote_ra_pubkey: Option<Vec<u8>>,
 }
 
 pub trait RpcCall<State>: Sized {

@@ -531,7 +531,7 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         .map(|cert| ra_tls::attestation::from_der(cert.as_bytes()))
         .transpose()?
         .flatten();
-    let attestation = match (request.quote_verifier, attestation) {
+    let (attestation, remote_ra_pubkey) = match (request.quote_verifier, attestation) {
         (Some(quote_verifier), Some(attestation)) => {
             let pubkey = request
                 .certificate
@@ -543,9 +543,9 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
                 .verify_with_ra_pubkey(&pubkey, quote_verifier.pccs_url.as_deref())
                 .await
                 .context("invalid quote")?;
-            Some(verified)
+            (Some(verified), Some(pubkey))
         }
-        _ => None,
+        _ => (None, None),
     };
     let payload = match data {
         Some(data) => {
@@ -566,6 +566,7 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         remote_endpoint: request.remote_addr.cloned().map(RemoteEndpoint::from),
         remote_app_id,
         remote_app_info,
+        remote_ra_pubkey,
     };
     let call = Call::construct(context).context("failed to construct call")?;
     let (status_code, output) = call

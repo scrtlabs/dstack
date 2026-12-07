@@ -224,6 +224,10 @@ pub(crate) struct PolicyDecision {
     /// check name -> "pass" | "fail" | "skip"
     pub checks: std::collections::BTreeMap<String, String>,
     pub reasons: Vec<String>,
+    /// Verified GPU claims (model, driver, VBIOS, UEID per GPU), when the
+    /// request carried GPU evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

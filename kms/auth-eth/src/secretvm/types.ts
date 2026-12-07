@@ -45,8 +45,21 @@ export interface TdxEvidence {
   rtmr3Events: Rtmr3Events;
 }
 
+/** K2: GPU evidence from GetAppKey and the nonce the KMS expects in it. */
+export interface GpuEvidenceField {
+  expectedNonce: string;
+  evidence: string;
+}
+
 export interface SecretVmBootInfo extends BootInfo {
   tdx: TdxEvidence;
+  gpu?: GpuEvidenceField;
+}
+
+/** What the decision log records about the GPUs (the evidence itself is not logged). */
+export interface GpuSummary {
+  arch: string;
+  gpus: { id: string; hwmodel: string; driverVersion: string; vbiosVersion: string; ueid: string }[];
 }
 
 export type CheckResult = 'pass' | 'fail' | 'skip';
@@ -58,6 +71,7 @@ export interface PolicyDecision {
   policyHash: string;
   checks: Record<string, CheckResult>;
   reasons: string[];
+  gpu?: GpuSummary;
 }
 
 export interface SecretVmBootResponse {

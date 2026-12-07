@@ -11,6 +11,10 @@ package kms;
 message GetAppKeyRequest {
   uint32 api_version = 1;
   string vm_config = 2;
+  // SecretVM: NVIDIA GPU evidence (the NRAS request JSON from gpu-attest).
+  // Its nonce must be sha256("secretvm-gpu-nonce:" || SPKI of the RA-TLS
+  // client certificate). Empty when the VM has no GPUs.
+  string gpu_evidence = 3;
 }
 
 message AppId {

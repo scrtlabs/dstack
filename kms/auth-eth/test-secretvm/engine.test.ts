@@ -14,6 +14,8 @@ import { DstackKms } from '../typechain-types/contracts/DstackKms';
 import {
   Kind,
   composePreimage,
+  gpuHostPreimage,
+  gpuProfilePreimage,
   guestPlatformPreimage,
   hostPlatformPreimage,
   hostPreimage,
@@ -23,6 +25,14 @@ import {
 import { PolicyReader } from '../src/secretvm/policy';
 import { SecretVmPolicyEngine } from '../src/secretvm/engine';
 import { SecretVmBootInfo } from '../src/secretvm/types';
+import { GpuVerification } from '../src/secretvm/gpu';
+
+const GPU_NONCE = 'ab'.repeat(32);
+const H100 = { hwmodel: 'GH100 A01 GSP BROM', driverVersion: '550.90.07', vbiosVersion: '96.00.9F.00.01' };
+const gpuResult = (ueids: string[]): GpuVerification => ({
+  arch: 'HOPPER',
+  gpus: ueids.map((ueid, i) => ({ id: `GPU-${i}`, ...H100, ueid })),
+});
 
 const hex = (byte: number, len: number) => Buffer.alloc(len, byte).toString('hex');
 
@@ -93,6 +103,10 @@ describe('SecretVM policy engine on anvil', () => {
   let appId: string;
   let engine: SecretVmPolicyEngine;
   let base: SecretVmBootInfo;
+  // What the stub GPU verifier answers next: claims, or an error to throw.
+  let gpuAnswer: GpuVerification | Error = gpuResult(['ueid-0', 'ueid-1']);
+  const gpuCalls: { expectedNonce: string; evidence: string }[] = [];
+  const withGpu = () => mutate((b) => (b.gpu = { expectedNonce: GPU_NONCE, evidence: '{"nonce":"…"}' }));
 
   const t = () => base.tdx;
   const preimages = () => ({
@@ -128,7 +142,13 @@ describe('SecretVM policy engine on anvil', () => {
     ).wait();
 
     const reader = new PolicyReader(anvil.provider, { kmsContract: await kms.getAddress(), cacheMs: 0 });
-    engine = new SecretVmPolicyEngine(reader);
+    engine = new SecretVmPolicyEngine(reader, async () => '', {
+      verify: async (input) => {
+        gpuCalls.push(input);
+        if (gpuAnswer instanceof Error) throw gpuAnswer;
+        return gpuAnswer;
+      },
+    });
   });
 
   afterAll(async () => anvil?.stop());
@@ -247,11 +267,58 @@ describe('SecretVM policy engine on anvil', () => {
     expect((await decide()).isAllowed).toBe(true);
   });
 
-  test('requireGpu: deny while GPU evidence is not supported (fail closed)', async () => {
-    await (await policy.setFlags(flags({ requireGpu: true }))).wait();
+  test('no GPU evidence: GPU checks skip, and requireGpu denies', async () => {
     const r = await decide();
+    expect(r.isAllowed).toBe(true);
+    expect(r.policy!.checks['gpu.present']).toBe('skip');
+    expect(r.policy!.checks['gpu.profile']).toBe('skip');
+    expect(r.policy!.gpu).toBeUndefined();
+
+    await (await policy.setFlags(flags({ requireGpu: true }))).wait();
+    const d = await decide();
+    expect(d.isAllowed).toBe(false);
+    expect(d.policy!.checks['gpu.present']).toBe('fail');
+    await (await policy.setFlags(flags())).wait();
+  });
+
+  test('GPU evidence: unknown profile denies, approved profile allows, summary is recorded', async () => {
+    gpuAnswer = gpuResult(['ueid-0', 'ueid-1']);
+    const before = await decide(withGpu());
+    expect(gpuCalls.at(-1)!.expectedNonce).toBe(GPU_NONCE);
+    expect(before.isAllowed).toBe(false);
+    expect(before.policy!.checks['gpu.present']).toBe('pass');
+    expect(before.policy!.checks['gpu.profile']).toBe('fail');
+    const profile = gpuProfilePreimage(H100.hwmodel, H100.driverVersion, H100.vbiosVersion);
+    expect(before.reason).toContain(valueHash(profile));
+
+    await (await policy.approve(Kind.GPU_PROFILE, profile)).wait();
+    await (await policy.setFlags(flags({ requireGpu: true }))).wait();
+    const after = await decide(withGpu());
+    expect(after.isAllowed).toBe(true);
+    expect(after.policy!.checks['gpu.host']).toBe('skip');
+    expect(after.policy!.gpu!.gpus.map((g) => g.ueid)).toEqual(['ueid-0', 'ueid-1']);
+    await (await policy.setFlags(flags())).wait();
+  });
+
+  test('GPU evidence that does not verify denies even when requireGpu is off', async () => {
+    gpuAnswer = new Error('NRAS overall attestation result is not true');
+    const r = await decide(withGpu());
     expect(r.isAllowed).toBe(false);
     expect(r.policy!.checks['gpu.present']).toBe('fail');
+    expect(r.reason).toContain('NRAS overall attestation result is not true');
+    gpuAnswer = gpuResult(['ueid-0', 'ueid-1']);
+  });
+
+  test('GPU host allowlist: every GPU must be approved', async () => {
+    await (await policy.setFlags(flags({ requireGpu: true, enforceGpuHostAllowlist: true }))).wait();
+    await (await policy.approve(Kind.GPU_HOST, gpuHostPreimage('ueid-0'))).wait();
+    const one = await decide(withGpu());
+    expect(one.policy!.checks['gpu.host']).toBe('fail');
+    expect(one.reason).toContain('GPU-1');
+    expect(one.reason).not.toContain('GPU-0 (');
+
+    await (await policy.approve(Kind.GPU_HOST, gpuHostPreimage('ueid-1'))).wait();
+    expect((await decide(withGpu())).isAllowed).toBe(true);
     await (await policy.setFlags(flags())).wait();
   });
 

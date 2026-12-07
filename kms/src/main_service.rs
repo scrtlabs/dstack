@@ -24,7 +24,7 @@ use scale::Decode;
 use sha2::Digest;
 use tokio::sync::OnceCell;
 use tracing::info;
-use upgrade_authority::{build_boot_info, local_kms_boot_info, BootInfo};
+use upgrade_authority::{build_boot_info, local_kms_boot_info, BootInfo, GpuEvidence};
 
 use crate::{
     config::{AuthApi, KmsConfig},
@@ -128,9 +128,28 @@ impl KmsState {
     }
 }
 
+/// Boot info for the decision log. GPU evidence can be hundreds of KB, so the
+/// log keeps its sha256; the verified GPU claims are in the policy decision.
+fn boot_log_fields(b: &BootInfo) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = fields(b);
+    if let Some(g) = &b.gpu {
+        m.insert(
+            "gpu".into(),
+            serde_json::json!({
+                "expectedNonce": hex::encode(&g.expected_nonce),
+                "evidenceSha256": hex::encode(sha2::Sha256::digest(g.evidence.as_bytes())),
+                "evidenceLen": g.evidence.len(),
+            }),
+        );
+    }
+    m
+}
+
 pub struct RpcHandler {
     state: KmsState,
     attestation: Option<VerifiedAttestation>,
+    /// SPKI of the client certificate `attestation` came from.
+    ra_pubkey: Option<Vec<u8>>,
 }
 
 struct SignCertAllowed {
@@ -191,13 +210,19 @@ impl RpcHandler {
 
     async fn ensure_kms_allowed(&self, vm_config: &str) -> Result<BootConfig, Denied> {
         let att = self.ensure_attested().map_err(Denied::bare)?;
-        self.ensure_app_attestation_allowed(att, true, false, vm_config)
+        self.ensure_app_attestation_allowed(att, true, false, vm_config, None)
             .await
     }
 
-    async fn ensure_app_boot_allowed(&self, vm_config: &str) -> Result<BootConfig, Denied> {
+    async fn ensure_app_boot_allowed(
+        &self,
+        vm_config: &str,
+        gpu_evidence: &str,
+    ) -> Result<BootConfig, Denied> {
         let att = self.ensure_attested().map_err(Denied::bare)?;
-        self.ensure_app_attestation_allowed(att, false, false, vm_config)
+        let gpu = GpuEvidence::from_request(gpu_evidence, self.ra_pubkey.as_deref())
+            .map_err(Denied::bare)?;
+        self.ensure_app_attestation_allowed(att, false, false, vm_config, gpu)
             .await
     }
 
@@ -254,9 +279,11 @@ impl RpcHandler {
         is_kms: bool,
         use_boottime_mr: bool,
         vm_config_str: &str,
+        gpu: Option<GpuEvidence>,
     ) -> Result<BootConfig, Denied> {
-        let boot_info =
+        let mut boot_info =
             build_boot_info(att, use_boottime_mr, vm_config_str).map_err(Denied::bare)?;
+        boot_info.gpu = gpu;
         let response = match self
             .state
             .config
@@ -312,7 +339,7 @@ impl RpcHandler {
         f.insert(
             "boot".into(),
             boot_info.map_or(serde_json::Value::Null, |b| {
-                serde_json::Value::Object(fields(b))
+                serde_json::Value::Object(boot_log_fields(b))
             }),
         );
         f.insert(
@@ -398,7 +425,7 @@ impl RpcHandler {
     ) -> Result<SignCertAllowed, Denied> {
         let (csr, attestation) = self.sign_cert_checks(request).await.map_err(Denied::bare)?;
         let cfg = self
-            .ensure_app_attestation_allowed(&attestation, false, true, &request.vm_config)
+            .ensure_app_attestation_allowed(&attestation, false, true, &request.vm_config, None)
             .await?;
         Ok(SignCertAllowed { csr, cfg })
     }
@@ -433,7 +460,10 @@ impl KmsRpc for RpcHandler {
         if let Err(e) = self.ensure_self_allowed().await {
             return Err(self.deny(OP, Denied::bare(e.context("KMS self authorization failed"))));
         }
-        let cfg = match self.ensure_app_boot_allowed(&request.vm_config).await {
+        let cfg = match self
+            .ensure_app_boot_allowed(&request.vm_config, &request.gpu_evidence)
+            .await
+        {
             Ok(cfg) => cfg,
             Err(d) => return Err(self.deny(OP, d).context("App not allowed")),
         };
@@ -611,6 +641,7 @@ impl RpcCall<KmsState> for RpcHandler {
         Ok(RpcHandler {
             state: context.state.clone(),
             attestation: context.attestation,
+            ra_pubkey: context.remote_ra_pubkey,
         })
     }
 }
