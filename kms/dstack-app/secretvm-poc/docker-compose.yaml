@@ -26,7 +26,7 @@ x-build: &build
   # a cache hit and the Rust workspace is compiled once.
   context: .
   args:
-    dstack_commit: 62f7d9ae108577de662178616d5e09712939f798
+    dstack_commit: 3d1832b4225a5356ba3815f411efa7e6574a07e4
   dockerfile_inline: |
     FROM rust:1.92-slim-bookworm
     ARG dstack_commit
@@ -64,7 +64,7 @@ services:
     build:
       context: .
       args:
-        dstack_commit: 62f7d9ae108577de662178616d5e09712939f798
+        dstack_commit: 3d1832b4225a5356ba3815f411efa7e6574a07e4
       dockerfile_inline: |
         FROM node:20-alpine
         ARG dstack_commit
