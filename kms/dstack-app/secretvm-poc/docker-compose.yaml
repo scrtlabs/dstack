@@ -11,6 +11,11 @@
 # Contracts: the Base Sepolia deployment in kms/auth-eth/deployments/84532.json
 # (scripts/deploy-secretvm-poc.sh).
 #
+# No environment: sections and no upper-case $VAR references: the SecretVM
+# portal treats those as secrets and, on edit, adds "env_file: usr/.env" to
+# every service. With no secrets stored that file does not exist and docker
+# compose refuses to start. Plain settings are baked into the images instead.
+#
 # Nothing secret lives in this file. The KMS root keys are generated at
 # bootstrap and stay on the encrypted VM disk (volume kms-certs). The guest
 # agent's own app keys are a throwaway CA generated at container start: the
@@ -21,15 +26,15 @@ x-build: &build
   # a cache hit and the Rust workspace is compiled once.
   context: .
   args:
-    DSTACK_COMMIT: b75459ad048c8fee1efa9c831f175b3bf5dcf835
+    dstack_commit: b75459ad048c8fee1efa9c831f175b3bf5dcf835
   dockerfile_inline: |
     FROM rust:1.92-slim-bookworm
-    ARG DSTACK_COMMIT
+    ARG dstack_commit
     RUN apt-get update && apt-get install -y --no-install-recommends \
           git ca-certificates pkg-config libssl-dev protobuf-compiler clang libclang-dev g++ openssl jq \
         && rm -rf /var/lib/apt/lists/*
     WORKDIR /src
-    RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$DSTACK_COMMIT"
+    RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$dstack_commit"
     # The repo toolchain file asks for extra targets (wasm, musl); the image
     # toolchain is the same version, so use it as is.
     RUN rm -f rust-toolchain.toml
@@ -40,9 +45,8 @@ x-build: &build
 services:
   kms:
     build: *build
-    environment:
-      - DSTACK_AGENT_ADDRESS=http://guest-agent:8070
-    entrypoint: ["sh", "-c", "mkdir -p /kms/certs /kms/images /kms/decision-log && exec dstack-kms -c /kms/kms.toml"]
+    # DSTACK_AGENT_ADDRESS is set here, not under environment: (see the top).
+    entrypoint: ["sh", "-c", "mkdir -p /kms/certs /kms/images /kms/decision-log && export DSTACK_AGENT_ADDRESS=http://guest-agent:8070 && exec dstack-kms -c /kms/kms.toml"]
     ports:
       - "8000:8000"
     volumes:
@@ -60,27 +64,27 @@ services:
     build:
       context: .
       args:
-        DSTACK_COMMIT: b75459ad048c8fee1efa9c831f175b3bf5dcf835
+        dstack_commit: b75459ad048c8fee1efa9c831f175b3bf5dcf835
       dockerfile_inline: |
         FROM node:20-alpine
-        ARG DSTACK_COMMIT
+        ARG dstack_commit
         RUN apk add --no-cache git
         WORKDIR /src
-        RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$DSTACK_COMMIT"
+        RUN git clone https://github.com/scrtlabs/dstack.git . && git checkout "$$dstack_commit"
         WORKDIR /src/kms/auth-eth
         RUN npm ci && npx tsc --project tsconfig.json
+        # KMS_CONTRACT_ADDR: the DstackKms proxy. sepolia.base.org caps
+        # eth_getLogs at 200 blocks; policy events are replayed from the first
+        # SecretVmAppPolicy deployment (0x8D16bE65...). The policy is read 2
+        # blocks behind head, so a reorg cannot flip a decision.
+        ENV HOST=0.0.0.0 \
+            PORT=8000 \
+            ETH_RPC_URL=https://sepolia.base.org \
+            KMS_CONTRACT_ADDR=0x2FD2355B1513902162828481cE65e61ef6d707C6 \
+            SECRETVM_POLICY_LOGS_FROM_BLOCK=66872308 \
+            SECRETVM_POLICY_LOGS_CHUNK=200 \
+            SECRETVM_POLICY_CONFIRMATIONS=2
         CMD ["node", "dist/src/main.js"]
-    environment:
-      - HOST=0.0.0.0
-      - PORT=8000
-      - ETH_RPC_URL=https://sepolia.base.org
-      - KMS_CONTRACT_ADDR=0x2FD2355B1513902162828481cE65e61ef6d707C6 # DstackKms proxy
-      # sepolia.base.org caps eth_getLogs at 200 blocks. Policy events are
-      # replayed from the first SecretVmAppPolicy deployment (0x8D16bE65...).
-      - SECRETVM_POLICY_LOGS_FROM_BLOCK=66872308
-      - SECRETVM_POLICY_LOGS_CHUNK=200
-      # Read the policy 2 blocks behind head, so a reorg cannot flip a decision.
-      - SECRETVM_POLICY_CONFIRMATIONS=2
     restart: unless-stopped
 
   guest-agent:
@@ -103,8 +107,9 @@ services:
         target: /etc/dstack/dstack.toml
       - source: agent_start
         target: /usr/local/bin/agent-start.sh
-        mode: 0555
-    entrypoint: ["/usr/local/bin/agent-start.sh"]
+    # Run through sh, so no file mode is needed (the portal rewrites
+    # "mode: 0555" as decimal 555).
+    entrypoint: ["sh", "/usr/local/bin/agent-start.sh"]
     restart: unless-stopped
 
 volumes:
