@@ -4,7 +4,7 @@
 #   kms          dstack KMS with auth_api type "secretvm-policy" and the signed
 #                decision log. Port 8000: RPC for the guests (RA-TLS, the KMS's
 #                own self-signed CA) and the raw log.
-#   log-proxy    the decision log only (GET /log*), on port 443 with the VM's
+#   log-proxy    Caddy: the decision log only (GET /log*), on port 443 with the VM's
 #                public certificate, so a browser opens it without warnings.
 #                Convenience only: the log entries are signed, and trust in
 #                the KMS never depends on this certificate.
@@ -66,17 +66,19 @@ services:
     restart: unless-stopped
 
   log-proxy:
-    image: nginx:1.27-alpine
+    # Caddy, not nginx: the guest's docker policy (opa-docker-authz) lets only
+    # traefik/caddy images mount /mnt/secure/cert.
+    image: caddy:2.10-alpine
     ports:
       - "443:443"
     volumes:
       # Written by the guest at boot (ZeroSSL / Let's Encrypt for the VM domain).
       - /mnt/secure/cert:/certs:ro
     configs:
-      - source: log_proxy_conf
-        target: /etc/nginx/conf.d/default.conf
+      - source: log_proxy_caddyfile
+        target: /etc/caddy/Caddyfile
     # Reload every 6 h so a renewed certificate is picked up.
-    entrypoint: ["sh", "-c", "nginx && while sleep 21600; do nginx -s reload; done"]
+    entrypoint: ["sh", "-c", "caddy start --config /etc/caddy/Caddyfile && while sleep 21600; do caddy reload --force --config /etc/caddy/Caddyfile; done"]
     depends_on:
       - kms
     restart: unless-stopped
@@ -168,27 +170,32 @@ configs:
       enabled = true
       auto_bootstrap_domain = ""
 
-  log_proxy_conf:
+  log_proxy_caddyfile:
     content: |
-      server {
-        listen 443 ssl;
-        ssl_certificate     /certs/secret_vm_fullchain.pem;
-        ssl_certificate_key /certs/secret_vm_private.pem;
+      {
+        auto_https off
+      }
+      :443 {
+        tls /certs/secret_vm_fullchain.pem /certs/secret_vm_private.pem
 
         # The log, its key and its epochs; nothing else of the KMS RPC.
-        location /log {
-          limit_except GET { deny all; }
+        @log path /log /log/*
+        handle @log {
+          @write not method GET HEAD
+          respond @write 405
           # The KMS's RPC certificate is issued by its own root, not a public
           # CA; this hop stays inside the VM's docker network.
-          proxy_pass https://kms:8000;
-          proxy_ssl_verify off;
-          proxy_set_header Host $$host;
+          reverse_proxy https://kms:8000 {
+            transport http {
+              tls_insecure_skip_verify
+            }
+          }
         }
-        location = / {
-          return 302 /log?view=decoded&only=decision;
+        handle / {
+          redir /log?view=decoded&only=decision 302
         }
-        location / {
-          return 404;
+        handle {
+          respond 404
         }
       }
 
