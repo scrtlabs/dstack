@@ -59,6 +59,7 @@ export class SecretVmPolicyEngine {
         checks,
         reasons,
         ...(gpu?.summary ? { gpu: gpu.summary } : {}),
+        changes: policy.changes,
       },
     };
   }

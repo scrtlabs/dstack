@@ -6,6 +6,7 @@
 // strings without 0x, as serde_human_bytes writes them.
 
 import { BootInfo } from '../types';
+import type { PolicyChange } from './policy';
 
 export interface Rtmr3Events {
   appId: string;
@@ -72,6 +73,8 @@ export interface PolicyDecision {
   checks: Record<string, CheckResult>;
   reasons: string[];
   gpu?: GpuSummary;
+  /** Contract changes the decision rests on; the KMS logs them separately. */
+  changes?: PolicyChange[];
 }
 
 export interface SecretVmBootResponse {

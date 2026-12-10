@@ -15,8 +15,15 @@
 //! The log key is derived from the KMS root k256 key, so it exists only inside
 //! the measured KMS. The root key signs the log key's public key
 //! (`GET /log/key`), which ties the log to the KMS identity.
+//!
+//! Policy changes (approve/revoke/flags in the app's policy contract, app
+//! registration and KMS-wide changes in DstackKms) are logged as
+//! `policy-change` entries, each once per epoch, before the first decision
+//! that sees them. A new epoch logs the history again, so every epoch reads
+//! on its own: change, then the decisions made under it.
 
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -63,6 +70,8 @@ pub(crate) struct DecisionLog {
 struct Inner {
     file: File,
     seq: u64,
+    /// Ids of the `append_once` entries already in this epoch.
+    once: HashSet<String>,
     /// Fail the next appends (tests only).
     #[cfg(test)]
     fail_writes: bool,
@@ -116,6 +125,7 @@ impl DecisionLog {
             inner: Mutex::new(Inner {
                 file,
                 seq: 0,
+                once: HashSet::new(),
                 #[cfg(test)]
                 fail_writes: false,
             }),
@@ -146,6 +156,37 @@ impl DecisionLog {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("log lock poisoned"))?;
+        self.append_locked(&mut inner, kind, fields)
+    }
+
+    /// Append an entry unless one with the same `id` was already appended in
+    /// this epoch. `id` is stored in the entry. Returns `None` for a repeat.
+    pub fn append_once(
+        &self,
+        kind: &str,
+        id: &str,
+        mut fields: Map<String, Value>,
+    ) -> Result<Option<EntryRef>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("log lock poisoned"))?;
+        if inner.once.contains(id) {
+            return Ok(None);
+        }
+        fields.insert("id".into(), json!(id));
+        let entry = self.append_locked(&mut inner, kind, fields)?;
+        // Only after it is on disk: a failed write is retried next time.
+        inner.once.insert(id.to_string());
+        Ok(Some(entry))
+    }
+
+    fn append_locked(
+        &self,
+        inner: &mut Inner,
+        kind: &str,
+        fields: Map<String, Value>,
+    ) -> Result<EntryRef> {
         let seq = inner.seq + 1;
         // Fixed fields first, then the entry's own fields.
         let mut entry = Map::new();
@@ -338,6 +379,38 @@ mod tests {
         log.set_fail_writes(false);
         let r = log.append("decision", Map::new()).unwrap();
         assert_eq!(r.seq, 2);
+    }
+
+    #[test]
+    fn append_once_logs_each_id_once_per_epoch() {
+        let dir = tempdir();
+        let mut f = Map::new();
+        f.insert("event".into(), json!("Approved"));
+        let log = DecisionLog::open(&dir, &root(), json!({})).unwrap();
+        assert!(log.append_once("policy-change", "0xaa:1", f.clone()).unwrap().is_some());
+        assert!(log.append_once("policy-change", "0xaa:1", f.clone()).unwrap().is_none());
+        assert!(log.append_once("policy-change", "0xaa:2", f.clone()).unwrap().is_some());
+
+        // A failed write is not remembered, so the change is retried.
+        log.set_fail_writes(true);
+        assert!(log.append_once("policy-change", "0xaa:3", f.clone()).is_err());
+        log.set_fail_writes(false);
+        assert!(log.append_once("policy-change", "0xaa:3", f.clone()).unwrap().is_some());
+
+        let bodies: Vec<Value> = log
+            .read(None, 1, 100)
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str(&l.body).unwrap())
+            .collect();
+        let ids: Vec<&str> = bodies[1..].iter().map(|b| b["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["0xaa:1", "0xaa:2", "0xaa:3"]);
+        assert_eq!(bodies[1]["type"], "policy-change");
+
+        // A new epoch logs the history again.
+        drop(log);
+        let log = DecisionLog::open(&dir, &root(), json!({})).unwrap();
+        assert!(log.append_once("policy-change", "0xaa:1", f).unwrap().is_some());
     }
 
     #[test]

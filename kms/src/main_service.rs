@@ -332,6 +332,18 @@ impl RpcHandler {
         let Some(log) = self.state.decision_log() else {
             return Ok(None);
         };
+        // Changes first, so the log reads "change, then the decisions made
+        // under it". Each change is written once per epoch.
+        for change in policy.map(|p| p.changes.as_slice()).unwrap_or_default() {
+            let (Some(id), serde_json::Value::Object(m)) =
+                (change.get("id").and_then(|v| v.as_str()), change)
+            else {
+                continue;
+            };
+            let mut m = m.clone();
+            m.remove("id");
+            log.append_once("policy-change", id, m)?;
+        }
         let mut f = serde_json::Map::new();
         f.insert("operation".into(), operation.into());
         f.insert("decision".into(), decision.into());

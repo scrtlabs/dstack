@@ -322,6 +322,32 @@ describe('SecretVM policy engine on anvil', () => {
     await (await policy.setFlags(flags())).wait();
   });
 
+  test('the decision carries the contract changes it rests on', async () => {
+    const r = await decide();
+    const changes = r.policy!.changes!;
+    const ids = changes.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.every((id) => /^0x[0-9a-f]{64}:\d+$/.test(id))).toBe(true);
+    // Oldest first.
+    const order = changes.map((c) => [c.block, c.logIndex]);
+    expect([...order].sort((a, b) => a[0] - b[0] || a[1] - b[1])).toEqual(order);
+
+    const registered = changes.find((c) => c.event === 'AppRegistered');
+    expect(registered).toMatchObject({ source: 'DstackKms', args: { appId } });
+    const approved = changes.filter((c) => c.source === 'SecretVmAppPolicy' && c.event === 'Approved');
+    expect(approved.map((c) => c.args.kindName)).toEqual(
+      expect.arrayContaining(['COMPOSE', 'IMAGE', 'GUEST_PLATFORM']),
+    );
+    expect(approved[0].args.valueHash).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(typeof approved[0].args.version).toBe('string');
+
+    // Another app's registration is not this app's change.
+    const other = ethers.Wallet.createRandom().address;
+    await (await kms.registerApp(other)).wait();
+    const after = (await decide()).policy!.changes!;
+    expect(after.some((c) => c.event === 'AppRegistered' && c.args.appId === other)).toBe(false);
+  });
+
   test('revoke, then roll back; each change has its own version and hash (S13.3)', async () => {
     const before = await decide();
     expect(before.isAllowed).toBe(true);
@@ -332,6 +358,10 @@ describe('SecretVM policy engine on anvil', () => {
     expect(revoked.policy!.checks['cpu.image']).toBe('fail');
     expect(revoked.policy!.policyVersion).toBe(before.policy!.policyVersion + 1);
     expect(revoked.policy!.policyHash).not.toBe(before.policy!.policyHash);
+
+    const revokeChange = revoked.policy!.changes!.at(-1)!;
+    expect(revokeChange).toMatchObject({ event: 'Revoked', args: { kindName: 'IMAGE' } });
+    expect(revokeChange.block).toBeLessThanOrEqual(revoked.policy!.policyBlock);
 
     await (await policy.approve(Kind.IMAGE, preimages().image)).wait();
     const restored = await decide();

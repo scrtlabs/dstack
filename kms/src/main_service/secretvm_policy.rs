@@ -228,6 +228,11 @@ pub(crate) struct PolicyDecision {
     /// request carried GPU evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<serde_json::Value>,
+    /// Policy and DstackKms events up to `policy_block` that concern this app
+    /// (plus KMS-wide ones), each with a unique `id`. Logged as separate
+    /// `policy-change` entries, not inside the decision.
+    #[serde(default, skip_serializing)]
+    pub changes: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -235,6 +240,20 @@ mod tests {
     use super::*;
 
     const QUOTE: &[u8] = include_bytes!("../../../ra-tls/assets/tdx_quote");
+
+    #[test]
+    fn policy_changes_are_read_but_not_put_in_the_decision() {
+        let p: PolicyDecision = serde_json::from_value(serde_json::json!({
+            "policyContract": "0x01", "policyVersion": 2, "policyBlock": 9,
+            "policyHash": "0x02", "checks": {}, "reasons": [],
+            "changes": [{"id": "0xaa:0", "event": "Approved"}]
+        }))
+        .unwrap();
+        assert_eq!(p.changes.len(), 1);
+        let logged = crate::decision_log::fields(&p);
+        assert!(!logged.contains_key("changes"));
+        assert_eq!(logged["policyVersion"], 2);
+    }
 
     /// Raw offsets in a TDX v4 quote: 48-byte header, then the TD report.
     fn raw(off: usize, len: usize) -> Vec<u8> {

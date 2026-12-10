@@ -20,6 +20,25 @@ export interface Flags {
   enforceGpuHostAllowlist: boolean;
 }
 
+/**
+ * One contract event that changed what a decision depends on: an approve,
+ * revoke or flags change in the app's policy contract, the app's registration
+ * in DstackKms, or a KMS-wide DstackKms change (allowed KMS measurement, OS
+ * image, gateway app id, …). The KMS logs each one once per epoch as a
+ * `policy-change` entry, before the first decision that sees it.
+ */
+export interface PolicyChange {
+  /** `<tx hash>:<log index>`, unique on the chain. */
+  id: string;
+  source: 'SecretVmAppPolicy' | 'DstackKms';
+  contract: string;
+  event: string;
+  args: Record<string, unknown>;
+  block: number;
+  tx: string;
+  logIndex: number;
+}
+
 /** What the checks need from the policy. Implemented over the chain below. */
 export interface PolicyView {
   contract: string;
@@ -27,6 +46,8 @@ export interface PolicyView {
   version: number;
   hash: string;
   flags: Flags;
+  /** Changes up to `block`, oldest first (see PolicyChange). */
+  changes: PolicyChange[];
   isAllowed(kind: Kind, valueHash: string): Promise<boolean>;
 }
 
@@ -54,6 +75,7 @@ export class PolicyReader {
   private hashes = new Map<string, string>();
   private scans = new Map<string, ScanState>();
   private locks = new Map<string, Promise<unknown>>();
+  private kmsScan: KmsScanState = { scannedTo: -1, changes: [] };
 
   constructor(
     private provider: ethers.Provider,
@@ -92,12 +114,17 @@ export class PolicyReader {
       enforceGpuHostAllowlist: f.enforceGpuHostAllowlist,
     };
     const hash = await this.policyHash(contract, Number(version), block);
+    const changes = [
+      ...(await this.kmsChanges(contract, block)),
+      ...(this.scans.get(contract)?.changes ?? []).filter((c) => c.block <= block),
+    ].sort((a, b) => a.block - b.block || a.logIndex - b.logIndex);
     const view: PolicyView = {
       contract,
       block,
       version: Number(version),
       hash,
       flags,
+      changes,
       isAllowed: (kind, valueHash) => policy.isAllowed(kind, valueHash, at),
     };
     if (cacheMs > 0) this.snapshots.set(contract, { at: Date.now(), view });
@@ -132,7 +159,7 @@ export class PolicyReader {
     // older block), fold into a fresh state instead.
     const from = this.opts.logsFromBlock ?? 0;
     let state = this.scans.get(contract);
-    const fresh = (): ScanState => ({ scannedTo: from - 1, active: new Set(), lastVersion: 0 });
+    const fresh = (): ScanState => ({ scannedTo: from - 1, active: new Set(), lastVersion: 0, changes: [] });
     if (!state) {
       state = fresh();
       this.scans.set(contract, state);
@@ -172,6 +199,7 @@ export class PolicyReader {
       for (const log of logs) {
         const ev = policy.interface.parseLog(log);
         if (!ev) continue;
+        state.changes.push(toChange('SecretVmAppPolicy', log, ev));
         if (ev.name === 'Approved') {
           state.active.add(`${Number(ev.args.kind)}:${ev.args.valueHash}`);
           state.lastVersion = Number(ev.args.version);
@@ -187,6 +215,38 @@ export class PolicyReader {
       // the state consistent and the next read resumes from here.
       state.scannedTo = end;
     }
+  }
+
+  /**
+   * DstackKms events up to `block` that concern `appId` (its registration) or
+   * every app (KMS-wide settings). Scanned incrementally, one scan at a time.
+   */
+  private async kmsChanges(appId: string, block: number): Promise<PolicyChange[]> {
+    const kmsAddr = this.opts.kmsContract;
+    if (!kmsAddr) return [];
+    const prev = this.locks.get(kmsAddr) ?? Promise.resolve();
+    const run = prev.then(async () => {
+      const kms = DstackKms__factory.connect(kmsAddr, this.provider);
+      const state = this.kmsScan;
+      if (state.scannedTo < 0) state.scannedTo = (this.opts.logsFromBlock ?? 0) - 1;
+      const chunk = this.opts.logsChunk ?? 10_000;
+      for (let start = state.scannedTo + 1; start <= block; start += chunk) {
+        const end = Math.min(block, start + chunk - 1);
+        for (const log of await this.getLogs(kmsAddr, start, end)) {
+          const ev = kms.interface.parseLog(log);
+          if (ev) state.changes.push(toChange('DstackKms', log, ev));
+        }
+        state.scannedTo = end;
+      }
+    });
+    this.locks.set(kmsAddr, run.catch(() => undefined));
+    await run;
+    const app = appId.toLowerCase();
+    return this.kmsScan.changes.filter((c) => {
+      if (c.block > block) return false;
+      const target = c.args.appId;
+      return typeof target !== 'string' || target.toLowerCase() === app;
+    });
   }
 
   private async getLogs(contract: string, fromBlock: number, toBlock: number): Promise<ethers.Log[]> {
@@ -209,6 +269,50 @@ interface ScanState {
   active: Set<string>;
   flags?: unknown[];
   lastVersion: number;
+  changes: PolicyChange[];
+}
+
+interface KmsScanState {
+  scannedTo: number;
+  changes: PolicyChange[];
+}
+
+/** JSON-friendly event arguments: named, bigint as decimal string. */
+function plain(v: unknown): unknown {
+  if (typeof v === 'bigint') return v.toString();
+  if (v instanceof ethers.Result) {
+    try {
+      const o = v.toObject();
+      if (Object.keys(o).length === v.length && !Object.keys(o).some((k) => /^_?\d+$/.test(k))) {
+        return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, plain(x)]));
+      }
+    } catch {
+      // Unnamed members: fall through to an array.
+    }
+    return Array.from(v, plain);
+  }
+  if (Array.isArray(v)) return v.map(plain);
+  return v;
+}
+
+function toChange(source: PolicyChange['source'], log: ethers.Log, ev: ethers.LogDescription): PolicyChange {
+  const args: Record<string, unknown> = {};
+  ev.fragment.inputs.forEach((input, i) => {
+    args[input.name || String(i)] = plain(ev.args[i]);
+  });
+  if (source === 'SecretVmAppPolicy' && args.kind !== undefined) {
+    args.kindName = Kind[Number(args.kind)] ?? 'UNKNOWN';
+  }
+  return {
+    id: `${log.transactionHash}:${log.index}`,
+    source,
+    contract: ethers.getAddress(log.address),
+    event: ev.name,
+    args,
+    block: log.blockNumber,
+    tx: log.transactionHash,
+    logIndex: log.index,
+  };
 }
 
 export { Kind };
