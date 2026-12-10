@@ -3,7 +3,11 @@
 //! HTTP side of the decision log (Nebius PoC, K3).
 //!
 //! - `GET /log?epoch=<epoch>&from=<seq>&limit=<n>`: signed entries, read-only.
-//!   No client attestation: entries are signed and hold no secrets.
+//!   No client attestation: entries are signed and hold no secrets. Each
+//!   `body` is the exact signed string, so it stays a JSON string.
+//! - `&view=decoded`: for reading, not for verification. Each body is parsed
+//!   into an object and the response is indented. `&only=<type>` (e.g.
+//!   `decision`) keeps one entry type, which drops the heartbeats.
 //! - `GET /log/epochs`: every epoch in the file.
 //! - `GET /log/key`: the log key, signed by the KMS root k256 key.
 //! - A fairing that logs key requests refused before the KMS handler ran
@@ -41,31 +45,70 @@ fn not_enabled() -> JsonResponse {
     )
 }
 
-#[rocket::get("/?<epoch>&<from>&<limit>")]
+#[rocket::get("/?<epoch>&<from>&<limit>&<view>&<only>")]
 pub(crate) fn get_log(
     state: &State<KmsState>,
     epoch: Option<String>,
     from: Option<u64>,
     limit: Option<usize>,
+    view: Option<String>,
+    only: Option<String>,
 ) -> JsonResponse {
     let Some(log) = state.decision_log() else {
         return not_enabled();
     };
     let limit = limit.unwrap_or(MAX_LIMIT).clamp(1, MAX_LIMIT);
-    match log.read(epoch.as_deref(), from.unwrap_or(1), limit) {
-        Ok(entries) => json_ok(json!({
-            "epoch": epoch.as_deref().unwrap_or(log.epoch()),
+    let entries = match log.read(epoch.as_deref(), from.unwrap_or(1), limit) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return (
+                Status::InternalServerError,
+                (
+                    ContentType::JSON,
+                    json!({"error": format!("{e:#}")}).to_string(),
+                ),
+            )
+        }
+    };
+    let epoch = epoch.as_deref().unwrap_or(log.epoch());
+    if view.as_deref() != Some("decoded") {
+        return json_ok(json!({
+            "epoch": epoch,
             "currentEpoch": log.epoch(),
             "entries": entries,
-        })),
-        Err(e) => (
-            Status::InternalServerError,
-            (
-                ContentType::JSON,
-                json!({"error": format!("{e:#}")}).to_string(),
-            ),
-        ),
+        }));
     }
+    let decoded = decoded_entries(&entries, only.as_deref());
+    let v = json!({
+        "epoch": epoch,
+        "currentEpoch": log.epoch(),
+        "note": "decoded view for reading; verify signatures against the raw view (without view=decoded)",
+        "entries": decoded,
+    });
+    (
+        Status::Ok,
+        (
+            ContentType::JSON,
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+        ),
+    )
+}
+
+/// Entries with each signed body parsed into an object, optionally only one
+/// entry type. For reading; signatures are over the raw body strings.
+fn decoded_entries(
+    entries: &[crate::decision_log::SignedLine],
+    only: Option<&str>,
+) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .map(|e| {
+            let body = serde_json::from_str::<serde_json::Value>(&e.body)
+                .unwrap_or_else(|_| serde_json::Value::String(e.body.clone()));
+            json!({"entry": body, "sig": e.sig})
+        })
+        .filter(|v| only.is_none_or(|t| v["entry"]["type"] == t))
+        .collect()
 }
 
 #[rocket::get("/epochs")]
@@ -167,6 +210,29 @@ impl Fairing for PreHandlerDenials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_view_parses_bodies_and_filters_by_type() {
+        use crate::decision_log::SignedLine;
+        let line = |body: &str| SignedLine {
+            body: body.into(),
+            sig: "0xsig".into(),
+        };
+        let entries = vec![
+            line(r#"{"seq":1,"type":"heartbeat"}"#),
+            line(r#"{"seq":2,"type":"decision","reason":"a \"quoted\" word"}"#),
+        ];
+        let all = decoded_entries(&entries, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1]["entry"]["reason"], "a \"quoted\" word");
+        assert_eq!(all[1]["sig"], "0xsig");
+        let only = decoded_entries(&entries, Some("decision"));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0]["entry"]["seq"], 2);
+        // a body that is not JSON is kept as a string, not dropped
+        let bad = decoded_entries(&[line("not json")], None);
+        assert_eq!(bad[0]["entry"], "not json");
+    }
 
     #[test]
     fn key_operations_are_recognised() {
