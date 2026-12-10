@@ -1,8 +1,13 @@
 # PoC KMS for the Nebius SecretVM policy (plan 2.2-2.5), deployed as a SecretVM
-# workload (TDX). Three containers:
+# workload (TDX). Four containers:
 #
 #   kms          dstack KMS with auth_api type "secretvm-policy" and the signed
-#                decision log. Port 8000 is the only public port.
+#                decision log. Port 8000: RPC for the guests (RA-TLS, the KMS's
+#                own self-signed CA) and the raw log.
+#   log-proxy    the decision log only (GET /log*), on port 443 with the VM's
+#                public certificate, so a browser opens it without warnings.
+#                Convenience only: the log entries are signed, and trust in
+#                the KMS never depends on this certificate.
 #   auth-api     the policy engine (kms/auth-eth). Reads DstackKms and
 #                SecretVmAppPolicy on Base Sepolia. Internal only.
 #   guest-agent  gives the KMS its own TDX quote and vm_config (attest, info).
@@ -26,7 +31,7 @@ x-build: &build
   # a cache hit and the Rust workspace is compiled once.
   context: .
   args:
-    dstack_commit: 3d1832b4225a5356ba3815f411efa7e6574a07e4
+    dstack_commit: 98cb867ba19afb76000ba8cbcea57ba6d1db1c69
   dockerfile_inline: |
     FROM rust:1.92-slim-bookworm
     ARG dstack_commit
@@ -60,11 +65,27 @@ services:
       - guest-agent
     restart: unless-stopped
 
+  log-proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "443:443"
+    volumes:
+      # Written by the guest at boot (ZeroSSL / Let's Encrypt for the VM domain).
+      - /mnt/secure/cert:/certs:ro
+    configs:
+      - source: log_proxy_conf
+        target: /etc/nginx/conf.d/default.conf
+    # Reload every 6 h so a renewed certificate is picked up.
+    entrypoint: ["sh", "-c", "nginx && while sleep 21600; do nginx -s reload; done"]
+    depends_on:
+      - kms
+    restart: unless-stopped
+
   auth-api:
     build:
       context: .
       args:
-        dstack_commit: 3d1832b4225a5356ba3815f411efa7e6574a07e4
+        dstack_commit: 98cb867ba19afb76000ba8cbcea57ba6d1db1c69
       dockerfile_inline: |
         FROM node:20-alpine
         ARG dstack_commit
@@ -146,6 +167,30 @@ configs:
       [core.onboard]
       enabled = true
       auto_bootstrap_domain = ""
+
+  log_proxy_conf:
+    content: |
+      server {
+        listen 443 ssl;
+        ssl_certificate     /certs/secret_vm_fullchain.pem;
+        ssl_certificate_key /certs/secret_vm_private.pem;
+
+        # The log, its key and its epochs; nothing else of the KMS RPC.
+        location /log {
+          limit_except GET { deny all; }
+          # The KMS's RPC certificate is issued by its own root, not a public
+          # CA; this hop stays inside the VM's docker network.
+          proxy_pass https://kms:8000;
+          proxy_ssl_verify off;
+          proxy_set_header Host $$host;
+        }
+        location = / {
+          return 302 /log?view=decoded&only=decision;
+        }
+        location / {
+          return 404;
+        }
+      }
 
   agent_toml:
     content: |
