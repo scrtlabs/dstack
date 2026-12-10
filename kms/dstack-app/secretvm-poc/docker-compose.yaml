@@ -192,7 +192,7 @@ configs:
           }
         }
         handle / {
-          redir /log?view=decoded&only=decision 302
+          redir * /log?view=decoded&only=decision 302
         }
         handle {
           respond 404
